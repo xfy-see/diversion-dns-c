@@ -111,6 +111,7 @@ class GroupUpstream:
         self.lock = threading.Lock()
         self.queries: list[tuple[str, int]] = []
         self.holds: dict[str, dict] = {}
+        self.drops: dict[str, int] = {}
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.settimeout(0.05)
@@ -154,12 +155,20 @@ class GroupUpstream:
             }
         return sent, release
 
+    def arm_drop_first(self, name: str, count: int = 1) -> None:
+        with self.lock:
+            self.drops[name.lower()] = count
+
     def _send_reply(self, data: bytes, peer, name: str, qtype: int, qclass: int, end: int,
                     addr_v4: str, addr_v6: str, ttl: int, rcode: int, nodata: bool) -> None:
         if rcode != 0:
             resp = data[:2] + struct.pack("!5H", 0x8180 | (rcode & 15), 1, 0, 0, 0) + data[12:end]
         elif nodata:
             resp = data[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 0) + data[12:end]
+        elif qtype == 12:
+            ptr = wire_name("nas.lan")
+            body = b"\xc0\x0c" + struct.pack("!HHIH", 12, qclass, ttl, len(ptr)) + ptr
+            resp = data[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + data[12:end] + body
         elif qtype in (64, 65):
             hint = ipaddress.ip_address("2001:db8::99").packed
             svc = struct.pack("!HBHH", 1, 0, 6, len(hint)) + hint
@@ -195,6 +204,13 @@ class GroupUpstream:
             with self.lock:
                 self.queries.append((name, qtype))
                 if self.silent:
+                    continue
+                drop_left = self.drops.get(name.lower(), 0)
+                if drop_left > 0:
+                    if drop_left == 1:
+                        self.drops.pop(name.lower(), None)
+                    else:
+                        self.drops[name.lower()] = drop_left - 1
                     continue
                 h = self.holds.get(name.lower())
                 if h and h["armed"]:
@@ -476,6 +492,9 @@ class MultiGroupSuite:
             self.test_flush_background_refresh_race(root, rules)
             self.test_filter_aaaa_blocks_svcb_https_hints(root, rules)
             self.test_dyn_group_ttl_cap_and_no_negative_cache(root, rules)
+            self.test_fast_udp_retry_and_timeout(root, rules)
+            self.test_direct_persistent_tcp_and_udp_sport_flush_race(root, rules)
+            self.test_group_cache_disabled_local_forwarding(root, rules)
             return {
                 "ok": True,
                 "binary_sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
@@ -490,6 +509,9 @@ class MultiGroupSuite:
                     "flush_background_refresh_race",
                     "filter_aaaa_blocks_svcb_https_hints",
                     "dyn_group_ttl_cap_and_no_negative_cache",
+                    "fast_udp_retry_and_timeout",
+                    "direct_persistent_tcp_and_udp_sport_flush_race",
+                    "group_cache_disabled_local_forwarding",
                 ],
             }
 
@@ -683,6 +705,132 @@ class MultiGroupSuite:
         finally:
             self.upstreams.pop("dyn", None)
             dyn_up.close()
+
+    def test_fast_udp_retry_and_timeout(self, root: Path, rules: dict[str, Path]) -> None:
+        """P1-09: fast UDP retry recovers on first dropped packet; timeout_ms bounds blackhole."""
+        self._reset_upstreams()
+        port = unused_tcp_udp_port()
+        us_port = unused_tcp_udp_port()
+        sock_path = root / "retry.sock"
+        stats_path = self.output / "stats-retry.json"
+        extra = "group.jp.udp_retry_ms=250\ngroup.jp.upstream_timeout_ms=1200\n"
+        with self.start_service(root, port, us_port, sock_path, stats_path, rules,
+                                extra_conf=extra, conf_name="retry.conf"):
+            self.upstreams["jp"].arm_drop_first("drop1.jp.example.test", 1)
+            r, ms = dns_udp(port, "drop1.jp.example.test", 1, 0x4001, 3.0)
+            self.require(r["rcode"] == 0 and r["addresses"] == ["203.0.113.30"], f"drop1 failed: {r}")
+            self.require(ms < 700.0, f"fast retry too slow: {ms:.1f}ms")
+            self.require(self.upstreams["jp"].count("drop1.jp.example.test", 1) == 2,
+                         f"expected 2 upstream packets for drop1, got {self.upstreams['jp'].count('drop1.jp.example.test', 1)}")
+
+            self.upstreams["jp"].set_answer(silent=True)
+            rd, ms_dead = dns_udp(port, "dead.jp.example.test", 1, 0x4002, 4.0)
+            self.require(rd["rcode"] == 2, f"expected SERVFAIL on timeout, got {rd}")
+            self.require(ms_dead < 2200.0, f"upstream_timeout_ms=1200 exceeded: {ms_dead:.1f}ms")
+            cnt = self.upstreams["jp"].count("dead.jp.example.test", 1)
+            self.require(3 <= cnt <= 6, f"unexpected retry packet count under 1200ms backoff: {cnt}")
+            self.upstreams["jp"].set_answer(silent=False)
+
+    def test_direct_persistent_tcp_and_udp_sport_flush_race(self, root: Path, rules: dict[str, Path]) -> None:
+        """P1-06a: same reused UDP source port and persistent TCP connection never leak pre-flush answer."""
+        self._reset_upstreams()
+        port = unused_tcp_udp_port()
+        us_port = unused_tcp_udp_port()
+        sock_path = root / "persist.sock"
+        stats_path = self.output / "stats-persist.json"
+        with self.start_service(root, port, us_port, sock_path, stats_path, rules,
+                                queue_timeout_ms=2000, conf_name="persist.conf"):
+            self.upstreams["jp"].set_answer(ipv4="192.0.2.92", ttl=60)
+            # 1. Single reused UDP source port with concurrent IDs across flush.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as usock:
+                usock.settimeout(4.0)
+                for i in range(4):
+                    name = f"sport{i}.jp.example.test"
+                    sent, release = self.upstreams["jp"].arm_hold(name, "192.0.2.91", 60)
+                    id1, id2 = 0x5100 + i * 2, 0x5101 + i * 2
+                    usock.sendto(build_query(name, 1, id1), ("127.0.0.1", port))
+                    self.require(sent.wait(2.0), f"sport hold not seen for {name}")
+                    fl = subprocess.run([str(self.binary), "flush", "-s", str(sock_path), "jp"],
+                                        capture_output=True, text=True, timeout=3)
+                    self.require(fl.returncode == 0, f"flush jp failed: {fl.stdout} {fl.stderr}")
+                    usock.sendto(build_query(name, 1, id2), ("127.0.0.1", port))
+                    time.sleep(0.04)
+                    release.set()
+                    got = {}
+                    for _ in range(2):
+                        pkt = usock.recv(65535)
+                        tx = struct.unpack("!H", pkt[:2])[0]
+                        got[tx] = decode_response(pkt)["addresses"]
+                    self.require(got.get(id1) == ["192.0.2.91"], f"old sport reply mismatch {got}")
+                    self.require(got.get(id2) == ["192.0.2.92"], f"stale sport reply leaked {got}")
+
+            # 2. Single persistent TCP connection across flush (sequential + queued).
+            def recv_exact(s: socket.socket, n: int) -> bytes:
+                buf = b""
+                while len(buf) < n:
+                    c = s.recv(n - len(buf))
+                    if not c:
+                        raise EOFError("tcp closed early")
+                    buf += c
+                return buf
+
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as tsock:
+                tsock.settimeout(5.0)
+                name = "ptcp.jp.example.test"
+                sent, release = self.upstreams["jp"].arm_hold(name, "192.0.2.91", 60)
+                q1 = build_query(name, 1, 0x5201)
+                q2 = build_query(name, 1, 0x5202)
+                tsock.sendall(struct.pack("!H", len(q1)) + q1)
+                self.require(sent.wait(2.0), "ptcp hold not seen")
+                fl = subprocess.run([str(self.binary), "flush", "-s", str(sock_path), "jp"],
+                                    capture_output=True, text=True, timeout=3)
+                self.require(fl.returncode == 0, f"flush jp failed: {fl.stdout} {fl.stderr}")
+                tsock.sendall(struct.pack("!H", len(q2)) + q2)
+                time.sleep(0.04)
+                release.set()
+                got = {}
+                for _ in range(2):
+                    length = struct.unpack("!H", recv_exact(tsock, 2))[0]
+                    pkt = recv_exact(tsock, length)
+                    got[struct.unpack("!H", pkt[:2])[0]] = decode_response(pkt)["addresses"]
+                self.require(got.get(0x5201) == ["192.0.2.91"], f"old ptcp reply mismatch {got}")
+                self.require(got.get(0x5202) == ["192.0.2.92"], f"stale ptcp reply leaked {got}")
+
+    def test_group_cache_disabled_local_forwarding(self, root: Path, rules: dict[str, Path]) -> None:
+        """P1-06a: group.local cache=0 forwards bare hostnames, .lan, and PTR uncached."""
+        self._reset_upstreams()
+        local_rules = root / "local.txt"
+        local_rules.write_text("domain:lan\ndomain:in-addr.arpa\nregexp:^[^.]+$\n")
+        local_up = GroupUpstream("local", "192.0.2.201", "2001:db8::201")
+        self.upstreams["local"] = local_up
+        try:
+            port = unused_tcp_udp_port()
+            us_port = unused_tcp_udp_port()
+            sock_path = root / "local.sock"
+            stats_path = self.output / "stats-local.json"
+            extra = (
+                f"group.local.domain_file={local_rules}\n"
+                f"group.local.upstream=127.0.0.1:{local_up.port}\n"
+                f"group.local.cache=0\n"
+                f"group.local.workers=1\n"
+            )
+            with self.start_service(root, port, us_port, sock_path, stats_path, rules,
+                                    extra_conf=extra, conf_name="local.conf"):
+                for qname, qtype in [("nas", 1), ("printer.lan", 1), ("1.100.168.192.in-addr.arpa", 12)]:
+                    r1, _ = dns_udp(port, qname, qtype)
+                    r2, _ = dns_udp(port, qname, qtype)
+                    self.require(r1["rcode"] == 0 and r1["answers"] == 1 and r2["rcode"] == 0 and r2["answers"] == 1,
+                                 f"local query failed {qname}: {r1} {r2}")
+                    self.require(local_up.count(qname, qtype) == 2,
+                                 f"local query {qname} was cached (count={local_up.count(qname, qtype)})")
+                local_up.set_answer(ipv4="192.0.2.202")
+                r3, _ = dns_udp(port, "printer.lan", 1)
+                self.require(r3["addresses"] == ["192.0.2.202"], f"local IP change not reflected: {r3}")
+                self.require(self.upstreams["cn"].count() == 0 and self.upstreams["foreign"].count() == 0,
+                             "local queries leaked to cn/foreign")
+        finally:
+            self.upstreams.pop("local", None)
+            local_up.close()
 
 
 def main() -> int:

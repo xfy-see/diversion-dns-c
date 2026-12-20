@@ -143,6 +143,7 @@ typedef struct {
     uint8_t prefix[2];
     size_t done;
     uint64_t udp_retry;
+    uint32_t udp_backoff_ms;
     worker_connection *cached;
     uint16_t query_id;
     bool reused, dirty;
@@ -529,7 +530,10 @@ static int resend_udp(exchange *x, const md_packet *q, char *err) {
         syserr(err, "resend upstream UDP query"); stop(x); return -1;
     }
     if ((size_t)n != q->len) { fail(err, "short upstream UDP resend"); stop(x); return -1; }
-    x->udp_retry = milliseconds() + 1000;
+    uint32_t next = x->udp_backoff_ms ? x->udp_backoff_ms : 1000u;
+    if (next < 1000u) next = next > 500u ? 1000u : next * 2u;
+    x->udp_backoff_ms = next;
+    x->udp_retry = milliseconds() + next;
     if (md_trace_cur) md_trace_cur->up_resends++;
     return 0;
 }
@@ -575,7 +579,10 @@ static int advance(exchange *x, short events, const md_packet *q, const md_quest
         x->done += (size_t)n;
         if ((!x->tcp && x->done == q->len) || (x->tcp && x->done == q->len + 2)) {
             x->done = 0; x->state = x->tcp ? TCP_LENGTH : UDP_READING;
-            if (!x->tcp) x->udp_retry = milliseconds() + 1000;
+            if (!x->tcp) {
+                x->udp_backoff_ms = x->upstream->udp_retry_ms ? x->upstream->udp_retry_ms : 1000u;
+                x->udp_retry = milliseconds() + x->udp_backoff_ms;
+            }
         }
     }
     if (x->state == UDP_READING && (events & POLLIN)) {
@@ -672,7 +679,8 @@ int md_forward_q(const md_upstream *us, size_t count, unsigned concurrent,
     }
     static atomic_size_t rotation = 0;
     size_t first = atomic_fetch_add_explicit(&rotation, 1, memory_order_relaxed) % count;
-    uint64_t deadline = milliseconds() + 5000;
+    uint32_t timeout_ms = us[0].timeout_ms ? us[0].timeout_ms : 5000u;
+    uint64_t deadline = milliseconds() + timeout_ms;
     prepare_worker(us, count);
     char last_error[MD_ERROR_SIZE] = "all upstreams failed";
     for (unsigned i = 0; i < concurrent; i++) {
@@ -728,7 +736,10 @@ int md_forward_q(const md_upstream *us, size_t count, unsigned concurrent,
     }
     if (have_error_response) result = 0;
     else if (err) {
-        if (milliseconds() >= deadline) snprintf(last_error, sizeof(last_error), "upstream query timed out after 5 seconds");
+        if (milliseconds() >= deadline) {
+            if (timeout_ms == 5000u) snprintf(last_error, sizeof(last_error), "upstream query timed out after 5 seconds");
+            else snprintf(last_error, sizeof(last_error), "upstream query timed out after %u ms", (unsigned)timeout_ms);
+        }
         snprintf(err, MD_ERROR_SIZE, "%s", last_error);
     }
 finished:

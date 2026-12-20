@@ -258,8 +258,16 @@ static void multi_group_contract(void) {
         "group.dyn.upstream=127.0.0.1:5305\n"
         "group.dyn.stale_ttl=0\n"
         "group.dyn.max_ttl=60\n"
-        "group.dyn.cache_negative=0\n",
-        test_dir, rules_path, rules_path);
+        "group.dyn.cache_negative=0\n"
+        "group.dyn.udp_retry_ms=250\n"
+        "group.dyn.upstream_timeout_ms=3000\n"
+        "group.local.domain_file=%s\n"
+        "group.local.upstream=127.0.0.1:5306\n"
+        "group.local.cache=0\n"
+        "nft_owner_file=%s/nft-owners.log\n"
+        "udp_retry_ms=500\n"
+        "upstream_timeout_ms=4000\n",
+        test_dir, rules_path, rules_path, rules_path, test_dir);
     accept_config(text);
     /* Up to 6 custom groups allowed; 7th is rejected. */
     size_t used = 0;
@@ -295,7 +303,20 @@ static void multi_group_contract(void) {
         "control_socket=relative.sock\n",
         "control_socket=/\n",
         "control_socket=/tmp/a b.sock\n",
-        "control_socket=/tmp/a.sock\ncontrol_socket=/tmp/b.sock\n"
+        "control_socket=/tmp/a.sock\ncontrol_socket=/tmp/b.sock\n",
+        "nft_owner_file=/tmp/owners.log\n", /* no nftset target */
+        "nftset_ipv4=inet,dns,cn4,ipv4_addr,32\nnft_owner_file=relative.log\n",
+        "nftset_ipv4=inet,dns,cn4,ipv4_addr,32\nnft_owner_file=/\n",
+        "nftset_ipv4=inet,dns,cn4,ipv4_addr,32\nnft_owner_file=/tmp/a.log\nnft_owner_file=/tmp/b.log\n",
+        "udp_retry_ms=49\n",
+        "udp_retry_ms=5001\n",
+        "upstream_timeout_ms=499\n",
+        "upstream_timeout_ms=15001\n",
+        "group.jp.cache=2\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.cache=0\ngroup.jp.stale_ttl=10\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.cache=0\ngroup.jp.cache_negative=0\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.udp_retry_ms=49\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.upstream_timeout_ms=499\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n"
     };
     for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) reject(bad[i]);
     snprintf(text, sizeof(text), "group.jp.domain_file=%s\n", rules_path);

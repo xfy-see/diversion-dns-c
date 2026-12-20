@@ -598,7 +598,9 @@ add element inet {table} jp4 {{ 192.0.2.88 }}
         # Short /tmp path keeps AF_UNIX sun_path within POSIX limits.
         sock_path = Path(f'/tmp/mdmg-kern-{os.getpid()}.sock')
         sock_path.unlink(missing_ok=True)
+        owner_file = out / 'nft-owners.log'
         extra = f'''control_socket={sock_path}
+nft_owner_file={owner_file}
 queue_timeout_ms=2000
 group.jp.domain_file={out}/mg-jp.txt
 group.jp.upstream=127.0.0.1:{jp_up.port}
@@ -648,11 +650,33 @@ group.us.workers=1
             time.sleep(0.1)
             jp4_race = elements('jp4')
             ans1, ans2 = answers(res1[2]), answers(res2[2])
-            ok = (ans1 == ['192.0.2.91'] and ans2 == ['192.0.2.92']
+            assert (ans1 == ['192.0.2.91'] and ans2 == ['192.0.2.92']
                   and '192.0.2.91' not in jp4_race and '192.0.2.92' in jp4_race
                   and '192.0.2.88' in jp4_race)
-            return {'ok': ok, 'jp4_after_jp': sorted(jp4_after_jp), 'sh4_after_jps': sorted(sh4_after_jps),
-                    'sh4_after_us': sorted(sh4_after_us), 'ans1': ans1, 'ans2': ans2, 'jp4_race': sorted(jp4_race)}
+            # 3. Crash recovery (SIGKILL): immediate flush after restart must delete .15 and refcount shared .77.
+            with jp_up.lock: jp_up.ip = '192.0.2.15'
+            with jps_up.lock: jps_up.ip = '192.0.2.77'
+            with us_up.lock: us_up.ip = '192.0.2.77'
+            assert answers(query('crash.jp.test', raw=True)[2]) == ['192.0.2.15']
+            assert answers(query('crash.jps.test', raw=True)[2]) == ['192.0.2.77']
+            assert answers(query('crash.us.test', raw=True)[2]) == ['192.0.2.77']
+            assert '192.0.2.15' in elements('jp4') and '192.0.2.77' in elements('shared4')
+            a.proc.kill()
+            a.proc.wait(timeout=5)
+            sock_path.unlink(missing_ok=True)
+            a = App('multi-group-flush-nft-recovered', cpu='2', extra=extra)
+            flush_grp('jp')
+            jp4_crash = elements('jp4')
+            assert '192.0.2.15' not in jp4_crash and '192.0.2.88' in jp4_crash
+            flush_grp('jps')
+            sh4_crash_jps = elements('shared4')
+            assert '192.0.2.77' in sh4_crash_jps
+            flush_grp('us')
+            sh4_crash_us = elements('shared4')
+            assert '192.0.2.77' not in sh4_crash_us
+            return {'ok': True, 'jp4_after_jp': sorted(jp4_after_jp), 'sh4_after_jps': sorted(sh4_after_jps),
+                    'sh4_after_us': sorted(sh4_after_us), 'ans1': ans1, 'ans2': ans2, 'jp4_race': sorted(jp4_race),
+                    'jp4_crash': sorted(jp4_crash), 'sh4_crash_jps': sorted(sh4_crash_jps), 'sh4_crash_us': sorted(sh4_crash_us)}
         finally:
             rc = a.stop()
             jp_up.close(); jps_up.close(); us_up.close()

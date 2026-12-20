@@ -358,9 +358,12 @@ This feature does not depend on dnsmasq-full.
 
 - `<name>` 为 `1..16` 位 `[a-z0-9][a-z0-9_-]*`（`cn` 与 `foreign` 为保留名，沿用顶层键）。
 - 可重复字段（每项上限 64）：`domain_file`、`upstream`、`listen_udp`、`listen_tcp`。
-- 单值字段：`mark`（支持十六进制）、`interface`、`concurrent`（`1..3`）、`filter_aaaa`（`0` 或 `1`）、`stale_ttl`（`0..86400`，默认继承 `cache_stale_ttl`，不能与 `cache_lazy_ttl` 共用）、`max_ttl`（`0..86400`，默认 `0` 表示不额外封顶，非零时同时限制首答与缓存 TTL 且不延长短 TTL）、`cache_negative`（`0` 或 `1`，默认 `1`；设为 `0` 时不缓存 `NXDOMAIN`、`SERVFAIL` 及空答 `NOERROR`）、`workers`（`1..16`，默认取 `min(--cpu, 2)`）、`nftset_ipv4`、`nftset_ipv6`。
+- 单值字段：`mark`（支持十六进制）、`interface`、`concurrent`（`1..3`）、`filter_aaaa`（`0` 或 `1`）、`cache`（`0` 或 `1`，默认 `1`；设为 `0` 时完全绕过缓存并直转上游，适用于本地域名/局域网反查组；不可与 `stale_ttl`/`cache_negative` 共用）、`stale_ttl`（`0..86400`，默认继承 `cache_stale_ttl`，不能与 `cache_lazy_ttl` 共用）、`max_ttl`（`0..86400`，默认 `0` 表示不额外封顶，非零时同时限制首答与缓存 TTL 且不延长短 TTL）、`cache_negative`（`0` 或 `1`，默认 `1`；设为 `0` 时不缓存 `NXDOMAIN`、`SERVFAIL` 及空答 `NOERROR`）、`udp_retry_ms`（`50..5000`，默认继承全局 `udp_retry_ms`；小于 `1000` 时按指数退避并封顶 `1000 ms`）、`upstream_timeout_ms`（`500..15000`，默认继承全局 `upstream_timeout_ms`）、`workers`（`1..16`，默认取 `min(--cpu, 2)`）、`nftset_ipv4`、`nftset_ipv6`。
 - 每个自定义组至少配置一个 `upstream`，以及至少一个 `domain_file` 或专属 `listen_udp`/`listen_tcp`。
-- 全局控制接口：`control_socket=/absolute/path.sock`（绝对路径，2–100 字节，创建权限 `0600`；若路径已存在且非 Unix socket 则拒绝启动且不删除原文件）。
+- 全局可选控制与恢复键：
+  - `control_socket=/absolute/path.sock`（绝对路径，2–100 字节，创建权限 `0600`；若路径已存在且非 Unix socket 则拒绝启动且不删除原文件）。
+  - `nft_owner_file=/var/run/diversion-dns-c/nft-owners.log`（需配置任一 `nftset` 目标；绝对路径 2–1000 字节；建议位于 `tmpfs`）。仅在新增 `(group, target, ip)` 归属时追加写入（权限 `0600`），`flush` 或超阈值时原子重写压缩，`md_engine_start` 时按当前分组与集合回放并自动忽略无效/已移除条目，支持进程异常退出重启后在无新查询前立即按组精确清理旧 `nftset` 元素。`check` 模式不读取也不创建该文件。
+  - `udp_retry_ms`（`50..5000`，默认 `1000`）与 `upstream_timeout_ms`（`500..15000`，默认 `5000`）：可按组覆盖，例如为专线组配置 `udp_retry_ms=250`（退避序列 `250→500→1000 ms`）和 `upstream_timeout_ms=3000`。
 
 ### 路由优先级与行为契约
 

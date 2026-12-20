@@ -635,12 +635,81 @@ TEST_NOINLINE static void test_dyn_group_max_ttl_and_no_negative(void) {
     md_engine_free(e); assert(!unlink(s->dyn_rules));
     free(s);
 }
+TEST_NOINLINE static void test_nft_owner_file_and_group_cache_bypass(void) {
+    struct { md_packet q, r; char jp_rules[600], local_rules[600], owner_file[600], extra[2048], cfg[4096], err[MD_ERROR_SIZE], out[128]; } *s = calloc(1, sizeof(*s));
+    assert(s);
+    test_reset();
+    snprintf(s->jp_rules, sizeof(s->jp_rules), "%s/jp-owner.txt", test_directory);
+    snprintf(s->local_rules, sizeof(s->local_rules), "%s/local-nocache.txt", test_directory);
+    snprintf(s->owner_file, sizeof(s->owner_file), "%s/nft-owners.log", test_directory);
+    test_write(s->jp_rules, "domain:jp.test\n");
+    test_write(s->local_rules, "domain:lan\n");
+    snprintf(s->extra, sizeof(s->extra),
+        "nft_owner_file=%s\n"
+        "udp_retry_ms=500\n"
+        "upstream_timeout_ms=4000\n"
+        "group.jp.domain_file=%s\n"
+        "group.jp.upstream=127.0.0.1:5303\n"
+        "group.jp.nftset_ipv4=inet,dns,jp4,ipv4_addr,32\n"
+        "group.jp.udp_retry_ms=250\n"
+        "group.jp.upstream_timeout_ms=3000\n"
+        "group.local.domain_file=%s\n"
+        "group.local.upstream=127.0.0.1:5304\n"
+        "group.local.cache=0\n",
+        s->owner_file, s->jp_rules, s->local_rules);
+    int n = snprintf(s->cfg, sizeof(s->cfg),
+        "listen_udp=127.0.0.1:5300\ncn_domain_file=%s\ncn_upstream=127.0.0.1:5301\nforeign_upstream=127.0.0.1:5302\n"
+        "nftset_ipv4=inet,dns,cn4,ipv4_addr,32\n%s",
+        test_rules, s->extra);
+    assert(n > 0 && (size_t)n < sizeof(s->cfg)); test_write(test_config, s->cfg);
+    /* check=true must never create nft_owner_file. */
+    md_engine *ec = md_engine_load(test_config, true, s->err); assert(ec); md_engine_free(ec);
+    assert(access(s->owner_file, F_OK) != 0);
+    md_engine *e1 = md_engine_load(test_config, false, s->err); assert(e1);
+    assert(!md_engine_start(e1, s->err));
+    /* Verify retry/timeout propagation onto md_upstream. */
+    assert(e1->groups[0].upstream.items[0].udp_retry_ms == 500u && e1->groups[0].upstream.items[0].timeout_ms == 4000u);
+    assert(e1->groups[2].upstream.items[0].udp_retry_ms == 250u && e1->groups[2].upstream.items[0].timeout_ms == 3000u);
+    assert(e1->groups[3].upstream.items[0].udp_retry_ms == 500u && e1->groups[3].upstream.items[0].timeout_ms == 4000u);
+    assert(!e1->groups[3].cache_enabled && e1->groups[2].cache_enabled);
+    /* group.local.cache=0 always misses cache and hits upstream on every query. */
+    s->q = test_question("nas.lan", 1, 0x0100);
+    (void)test_resolve(e1, &s->q); (void)test_resolve(e1, &s->q);
+    assert(test_calls[3] == 2);
+    md_dns_query qv = {0};
+    assert(md_engine_dispatch_q(e1, 0, &s->q, &qv, &s->r) == 1u + 3u);
+    /* Resolving jp persists ownership entry immediately to nft_owner_file. */
+    test_addr = 15;
+    s->q = test_question("saved.jp.test", 1, 0x0100);
+    (void)test_resolve(e1, &s->q);
+    assert(test_calls[2] == 1);
+    md_engine_free(e1);
+    char journal[4096]; test_read_file(s->owner_file, journal, sizeof(journal));
+    assert(strstr(journal, "+ jp inet dns jp4 203.0.113.15\n"));
+    /* Append bogus and obsolete lines; restart must replay valid entry and compact. */
+    FILE *jf = fopen(s->owner_file, "ab"); assert(jf);
+    assert(fputs("bad line\n+ removed inet dns old4 203.0.113.99\n+ jp inet dns missing 203.0.113.88\n", jf) >= 0);
+    assert(!fclose(jf));
+    md_engine *e2 = md_engine_load(test_config, false, s->err); assert(e2);
+    assert(!md_engine_start(e2, s->err));
+    unsigned owned = 0;
+    for (size_t i = 0; i < NFT_OWNER_CAP; i++)
+        if (e2->nft_owners[i].used && e2->nft_owners[i].key[3] == 15 && (e2->nft_owners[i].group_mask & (1u << 2)))
+            owned++;
+    assert(owned == 1);
+    assert(!md_engine_flush_cache(e2, "jp", s->out, sizeof(s->out)));
+    test_read_file(s->owner_file, journal, sizeof(journal));
+    assert(!strstr(journal, "203.0.113.15") && !strstr(journal, "bad line"));
+    md_engine_free(e2);
+    assert(!unlink(s->owner_file)); assert(!unlink(s->jp_rules)); assert(!unlink(s->local_rules));
+    free(s);
+}
 int main(void) {
     strcpy(test_directory, "/tmp/mosdns-fixed-engine-XXXXXX"); assert(mkdtemp(test_directory));
     snprintf(test_rules, sizeof(test_rules), "%s/cn.txt", test_directory);
     snprintf(test_config, sizeof(test_config), "%s/config.conf", test_directory);
     test_write(test_rules, "domain:cn\nfull:exact.test\nkeyword:needle\nregexp:^asset-[0-9]+\\.test$\n");
-    test_tunnel_override(); test_multi_group_routing(); test_dyn_group_max_ttl_and_no_negative(); test_split_and_cnames(); test_cache_keeps_nft(); test_negative_and_isolation();
+    test_tunnel_override(); test_multi_group_routing(); test_dyn_group_max_ttl_and_no_negative(); test_nft_owner_file_and_group_cache_bypass(); test_split_and_cnames(); test_cache_keeps_nft(); test_negative_and_isolation();
     test_disabled_cache_and_group_options(); test_failures_and_entry(); test_deadlines_and_null_errors(); test_lazy_refresh();
     test_stale_refresh_failure(); test_stale_override(); test_prefetch(); test_counters_and_bypass(); test_warm_file(); test_warm_lifecycle();
     assert(!unlink(test_config)); assert(!unlink(test_rules)); assert(!rmdir(test_directory));

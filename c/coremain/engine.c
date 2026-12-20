@@ -43,7 +43,7 @@ typedef enum {
     CACHE_WARM_FILE, CACHE_WARM_MAX, CACHE_WARM_QPS, CACHE_WARM_SAVE,
     CACHE_KEEP_FILE, CACHE_KEEP_QPS, CACHE_KEEP_PERCENT,
     STATS_FILE, STATS_INTERVAL, TUNNEL_FILE, TUNNEL_NFT4, TUNNEL_NFT6,
-    CONTROL_SOCKET,
+    CONTROL_SOCKET, NFT_OWNER_FILE, UDP_RETRY_MS, UPSTREAM_TIMEOUT_MS,
     KEY_COUNT
 } config_key;
 static const char *const key_names[KEY_COUNT] = {
@@ -58,7 +58,7 @@ static const char *const key_names[KEY_COUNT] = {
     "cache_warm_file", "cache_warm_max", "cache_warm_qps", "cache_warm_save_interval",
     "cache_keep_file", "cache_keep_qps", "cache_keep_percent",
     "stats_file", "stats_interval", "tunnel_domain_file", "tunnel_nftset_ipv4", "tunnel_nftset_ipv6",
-    "control_socket"
+    "control_socket", "nft_owner_file", "udp_retry_ms", "upstream_timeout_ms"
 };
 /* 可重复（列表）键；其余键只能出现一次。 */
 static bool list_key(size_t k) { return k <= FOREIGN_UPSTREAM || k == CACHE_STALE_OVERRIDE || k == TUNNEL_FILE; }
@@ -70,13 +70,15 @@ typedef enum {
     GF_MARK, GF_INTERFACE, GF_CONCURRENT, GF_FILTER_AAAA,
     GF_STALE_TTL, GF_WORKERS, GF_NFT4, GF_NFT6,
     GF_MAX_TTL, GF_CACHE_NEGATIVE,
+    GF_CACHE, GF_UDP_RETRY_MS, GF_UPSTREAM_TIMEOUT_MS,
     GF_COUNT
 } group_field;
 static const char *const group_field_names[GF_COUNT] = {
     "domain_file", "upstream", "listen_udp", "listen_tcp",
     "mark", "interface", "concurrent", "filter_aaaa",
     "stale_ttl", "workers", "nftset_ipv4", "nftset_ipv6",
-    "max_ttl", "cache_negative"
+    "max_ttl", "cache_negative",
+    "cache", "udp_retry_ms", "upstream_timeout_ms"
 };
 static bool group_list_field(size_t f) { return f <= GF_LISTEN_TCP; }
 typedef struct { char *text; size_t line; } config_value;
@@ -96,14 +98,16 @@ typedef struct {
     upstream_group upstream;
     md_nft *nft;
     int nft_target_id[2]; /* 0=v4, 1=v6, -1=disabled */
-    bool filter_aaaa, cache_negative;
-    uint32_t max_ttl;
+    bool filter_aaaa, cache_negative, cache_enabled;
+    uint32_t max_ttl, udp_retry_ms, upstream_timeout_ms;
     unsigned workers; /* 0 = follow global --cpu */
     pthread_rwlock_t commit_lock;
     bool commit_lock_ok;
 } routing_group;
 #define NFT_TARGET_SLOTS (MD_MAX_GROUPS * 2u + 2u)
 #define NFT_OWNER_CAP 8192u
+#define NFT_OWNER_FILE_MAX (4u * 1024u * 1024u)
+#define NFT_OWNER_ROWS_MAX 131072u
 typedef struct {
     char family[5], table[128], set[128];
     unsigned mask;
@@ -138,6 +142,9 @@ struct md_engine {
     pthread_mutex_t nft_owner_lock;
     bool nft_owner_lock_ok;
     uint32_t nft_owner_touch;
+    char *nft_owner_file;
+    int nft_owner_fd;
+    size_t nft_owner_journal_lines;
     char *control_socket;
     md_listener *listeners; size_t listener_count;
     md_server_limits limits;
@@ -328,7 +335,7 @@ static int check_interface(const char *device, const char *path, size_t line, ch
         if (*p < 33 || *p > 126) return config_error(err, path, line, "interface must use printable ASCII");
     return 0;
 }
-static int init_upstream_group(upstream_group *group, const config_values *addresses, uint32_t mark, const char *device, uint32_t concurrent, const char *path, size_t line, char *err) {
+static int init_upstream_group(upstream_group *group, const config_values *addresses, uint32_t mark, const char *device, uint32_t concurrent, uint32_t udp_retry_ms, uint32_t timeout_ms, const char *path, size_t line, char *err) {
     group->count = addresses->count; group->concurrent = concurrent;
     group->items = calloc(group->count, sizeof(*group->items));
     if (!group->items) return config_error(err, path, line, "out of memory");
@@ -336,10 +343,12 @@ static int init_upstream_group(upstream_group *group, const config_values *addre
         const config_value *v = &addresses->values[i];
         if (md_upstream_init(&group->items[i], v->text, NULL, mark, device, err))
             return config_error(err, path, v->line, err);
+        group->items[i].udp_retry_ms = udp_retry_ms;
+        group->items[i].timeout_ms = timeout_ms;
     }
     return 0;
 }
-static int build_upstreams(md_engine *e, const config *c, bool foreign, const char *path, char *err) {
+static int build_upstreams(md_engine *e, const config *c, bool foreign, uint32_t udp_retry_ms, uint32_t timeout_ms, const char *path, char *err) {
     config_key addresses = foreign ? FOREIGN_UPSTREAM : CN_UPSTREAM;
     config_key mark_key = foreign ? FOREIGN_MARK : CN_MARK;
     config_key device_key = foreign ? FOREIGN_INTERFACE : CN_INTERFACE;
@@ -348,7 +357,10 @@ static int build_upstreams(md_engine *e, const config *c, bool foreign, const ch
     if (config_number(c, mark_key, 0, 0, UINT32_MAX, true, &mark, path, err) ||
         config_number(c, concurrent_key, 1, 1, 3, false, &concurrent, path, err)) return -1;
     if (check_interface(device, path, key_line(c, device_key), err)) return -1;
-    return init_upstream_group(&e->groups[foreign ? 1 : 0].upstream, &c->keys[addresses], mark, device, concurrent, path, key_line(c, addresses), err);
+    routing_group *g = &e->groups[foreign ? 1 : 0];
+    g->udp_retry_ms = udp_retry_ms;
+    g->upstream_timeout_ms = timeout_ms;
+    return init_upstream_group(&g->upstream, &c->keys[addresses], mark, device, concurrent, udp_retry_ms, timeout_ms, path, key_line(c, addresses), err);
 }
 static int append_listeners(md_engine *e, size_t *n, const config_values *list, bool tcp, size_t entry, uint32_t idle, const char *path, char *err) {
     for (size_t i = 0; i < list->count; i++) {
@@ -504,7 +516,7 @@ static int build_cache(md_engine *e, const config *c, uint32_t capacity, uint32_
         return config_error(err, path, key_line(c, CACHE_SIZE), "cannot allocate cache");
     return 0;
 }
-static int build_custom_group(md_engine *e, const custom_group_config *gc, size_t idx, uint32_t capacity, const char *path, size_t last_line, char *err) {
+static int build_custom_group(md_engine *e, const custom_group_config *gc, size_t idx, uint32_t capacity, uint32_t def_retry_ms, uint32_t def_timeout_ms, const char *path, size_t last_line, char *err) {
     routing_group *g = &e->groups[idx];
     strcpy(g->name, gc->name);
     if (!gc->fields[GF_UPSTREAM].count)
@@ -513,22 +525,34 @@ static int build_custom_group(md_engine *e, const custom_group_config *gc, size_
         return config_error(err, path, gc->first_line, "group requires domain_file or listen_udp/listen_tcp");
     if (gc->fields[GF_STALE_TTL].count && !capacity)
         return config_error(err, path, gc->fields[GF_STALE_TTL].values[0].line, "group stale_ttl requires nonzero cache_size");
-    uint32_t mark, concurrent, filter_aaaa, workers, max_ttl, cache_negative;
+    uint32_t mark, concurrent, filter_aaaa, workers, max_ttl, cache_negative, cache_enabled, retry_ms, timeout_ms;
     if (values_number(&gc->fields[GF_MARK], "group mark", 0, 0, UINT32_MAX, true, &mark, path, last_line, err) ||
         values_number(&gc->fields[GF_CONCURRENT], "group concurrent", 1, 1, 3, false, &concurrent, path, last_line, err) ||
         values_number(&gc->fields[GF_FILTER_AAAA], "group filter_aaaa", 0, 0, 1, false, &filter_aaaa, path, last_line, err) ||
         values_number(&gc->fields[GF_WORKERS], "group workers", 0, 1, 16, false, &workers, path, last_line, err) ||
         values_number(&gc->fields[GF_MAX_TTL], "group max_ttl", 0, 0, 86400, false, &max_ttl, path, last_line, err) ||
-        values_number(&gc->fields[GF_CACHE_NEGATIVE], "group cache_negative", 1, 0, 1, false, &cache_negative, path, last_line, err)) return -1;
+        values_number(&gc->fields[GF_CACHE_NEGATIVE], "group cache_negative", 1, 0, 1, false, &cache_negative, path, last_line, err) ||
+        values_number(&gc->fields[GF_CACHE], "group cache", 1, 0, 1, false, &cache_enabled, path, last_line, err) ||
+        values_number(&gc->fields[GF_UDP_RETRY_MS], "group udp_retry_ms", def_retry_ms, 50, 5000, false, &retry_ms, path, last_line, err) ||
+        values_number(&gc->fields[GF_UPSTREAM_TIMEOUT_MS], "group upstream_timeout_ms", def_timeout_ms, 500, 15000, false, &timeout_ms, path, last_line, err)) return -1;
+    if (!cache_enabled) {
+        if (gc->fields[GF_STALE_TTL].count)
+            return config_error(err, path, gc->fields[GF_STALE_TTL].values[0].line, "group stale_ttl requires group cache=1");
+        if (gc->fields[GF_CACHE_NEGATIVE].count)
+            return config_error(err, path, gc->fields[GF_CACHE_NEGATIVE].values[0].line, "group cache_negative requires group cache=1");
+    }
     if (gc->fields[GF_CACHE_NEGATIVE].count && !capacity)
         return config_error(err, path, gc->fields[GF_CACHE_NEGATIVE].values[0].line, "group cache_negative requires nonzero cache_size");
     const char *device = gc->fields[GF_INTERFACE].count ? gc->fields[GF_INTERFACE].values[0].text : "";
     size_t dev_line = gc->fields[GF_INTERFACE].count ? gc->fields[GF_INTERFACE].values[0].line : gc->first_line;
     if (check_interface(device, path, dev_line, err)) return -1;
-    if (init_upstream_group(&g->upstream, &gc->fields[GF_UPSTREAM], mark, device, concurrent, path, gc->fields[GF_UPSTREAM].values[0].line, err)) return -1;
+    if (init_upstream_group(&g->upstream, &gc->fields[GF_UPSTREAM], mark, device, concurrent, retry_ms, timeout_ms, path, gc->fields[GF_UPSTREAM].values[0].line, err)) return -1;
     g->filter_aaaa = filter_aaaa != 0;
     g->cache_negative = cache_negative != 0;
+    g->cache_enabled = cache_enabled != 0;
     g->max_ttl = max_ttl;
+    g->udp_retry_ms = retry_ms;
+    g->upstream_timeout_ms = timeout_ms;
     g->workers = workers;
     if (gc->fields[GF_DOMAIN_FILE].count) {
         if (!(g->domains = md_domain_new())) return config_error(err, path, gc->fields[GF_DOMAIN_FILE].values[0].line, "out of memory");
@@ -580,6 +604,9 @@ static int build_config(md_engine *e, const config *c, const char *path, char *e
     for (size_t g = 0; g < MD_MAX_GROUPS; g++) {
         atomic_init(&e->group_epoch[g], 1);
         e->groups[g].cache_negative = true;
+        e->groups[g].cache_enabled = true;
+        e->groups[g].udp_retry_ms = 1000u;
+        e->groups[g].upstream_timeout_ms = 5000u;
         e->groups[g].nft_target_id[0] = e->groups[g].nft_target_id[1] = -1;
         if (pthread_rwlock_init(&e->groups[g].commit_lock, NULL))
             return config_error(err, path, 1, "cannot initialize group commit lock");
@@ -602,10 +629,14 @@ static int build_config(md_engine *e, const config *c, const char *path, char *e
         if (!(e->control_socket = strdup(ctrl)))
             return config_error(err, path, key_line(c, CONTROL_SOCKET), "out of memory");
     }
-    if (build_upstreams(e, c, false, path, err) || build_upstreams(e, c, true, path, err) ||
+    uint32_t def_retry_ms, def_timeout_ms;
+    if (config_number(c, UDP_RETRY_MS, 1000, 50, 5000, false, &def_retry_ms, path, err) ||
+        config_number(c, UPSTREAM_TIMEOUT_MS, 5000, 500, 15000, false, &def_timeout_ms, path, err)) return -1;
+    if (build_upstreams(e, c, false, def_retry_ms, def_timeout_ms, path, err) ||
+        build_upstreams(e, c, true, def_retry_ms, def_timeout_ms, path, err) ||
         build_listeners(e, c, path, err)) return -1;
     for (size_t g = 0; g < c->custom_count; g++)
-        if (build_custom_group(e, &c->custom[g], 2 + g, capacity, path, c->last_line, err)) return -1;
+        if (build_custom_group(e, &c->custom[g], 2 + g, capacity, def_retry_ms, def_timeout_ms, path, c->last_line, err)) return -1;
     char nft[1025] = "";
     for (config_key k = NFT4; k <= NFT6; k++) if (c->keys[k].count) {
         if (validate_nft(value(c, k), k == NFT6, err)) return config_error(err, path, key_line(c, k), err);
@@ -635,6 +666,16 @@ static int build_config(md_engine *e, const config *c, const char *path, char *e
     }
     bool any_nft = e->tunnel_nft != NULL;
     for (size_t g = 0; g < e->group_count; g++) if (e->groups[g].nft) any_nft = true;
+    const char *owner_path = value(c, NFT_OWNER_FILE);
+    if (*owner_path) {
+        if (!any_nft)
+            return config_error(err, path, key_line(c, NFT_OWNER_FILE), "nft_owner_file requires a target");
+        size_t len = strlen(owner_path);
+        if (owner_path[0] != '/' || len < 2 || len > 1000 || strpbrk(owner_path, "\t\r\n"))
+            return config_error(err, path, key_line(c, NFT_OWNER_FILE), "nft_owner_file requires absolute path (2..1000 bytes)");
+        if (!(e->nft_owner_file = strdup(owner_path)))
+            return config_error(err, path, key_line(c, NFT_OWNER_FILE), "out of memory");
+    }
     uint32_t fast;
     if (config_number(c, NFT_FAST, 0, 0, 1, false, &fast, path, err)) return -1;
     if (fast && !any_nft)
@@ -723,18 +764,95 @@ static void mask_key(uint8_t out[16], const uint8_t *src, unsigned bytes, unsign
         else { out[i] &= bits ? (uint8_t)(0xffu << (8 - bits)) : 0; bits = 0; }
     }
 }
-typedef struct { md_engine *e; unsigned group; const int *tids; } nft_owner_ctx;
-static int nft_owner_rr(const md_packet *p, const md_rr *rr, void *arg) {
-    nft_owner_ctx *ctx = arg;
-    if (rr->section || rr->class_ != 1 || (rr->type != 1 && rr->type != 28)) return 0;
-    unsigned v6 = rr->type == 28 ? 1u : 0u;
-    int tid = ctx->tids[v6];
-    unsigned bytes = v6 ? 16u : 4u;
-    if (tid < 0 || rr->data_len != bytes) return 0;
-    md_engine *e = ctx->e;
-    uint8_t masked[16];
-    mask_key(masked, p->data + rr->data_offset, bytes, e->nft_targets[tid].mask);
-    uint8_t bit = (uint8_t)(1u << ctx->group);
+static int nft_owner_write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+static int nft_owner_open_append_locked(md_engine *e) {
+    if (!e->nft_owner_file) return -1;
+    if (e->nft_owner_fd >= 0) return e->nft_owner_fd;
+    int fd = open(e->nft_owner_file, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+    e->nft_owner_fd = fd;
+    return fd;
+}
+static void nft_owner_rewrite_locked(md_engine *e) {
+    if (!e->nft_owner_file || !e->nft_owners) return;
+    struct stat st;
+    if (!lstat(e->nft_owner_file, &st)) {
+        if (!S_ISREG(st.st_mode)) {
+            fprintf(stderr, "nft owner: refusing non-regular path %s\n", e->nft_owner_file);
+            return;
+        }
+    } else if (errno != ENOENT) return;
+    char tmp[1100];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", e->nft_owner_file);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return;
+    int flags = fcntl(fd, F_GETFD);
+    bool ok = flags >= 0 && !fcntl(fd, F_SETFD, flags | FD_CLOEXEC) && !fchmod(fd, 0600);
+    if (ok) {
+        const char hdr[] = "# diversion-dns nft-owners v1\n";
+        ok = !nft_owner_write_all(fd, hdr, sizeof(hdr) - 1);
+    }
+    for (size_t i = 0; ok && i < NFT_OWNER_CAP; i++) {
+        const nft_owner_entry *ent = &e->nft_owners[i];
+        if (!ent->used || !ent->group_mask || ent->target_id >= e->nft_target_count) continue;
+        const nft_target_slot *s = &e->nft_targets[ent->target_id];
+        char ip[INET6_ADDRSTRLEN];
+        if (!inet_ntop(s->ipv6 ? AF_INET6 : AF_INET, ent->key, ip, sizeof(ip))) continue;
+        for (size_t g = 0; ok && g < e->group_count; g++) {
+            if (!(ent->group_mask & (uint8_t)(1u << g))) continue;
+            char line[384];
+            int ln = snprintf(line, sizeof(line), "+ %s %s %s %s %s\n",
+                              e->groups[g].name, s->family, s->table, s->set, ip);
+            if (ln > 0 && (size_t)ln < sizeof(line))
+                ok = !nft_owner_write_all(fd, line, (size_t)ln);
+        }
+    }
+    if (ok && fsync(fd)) ok = false;
+    if (close(fd)) ok = false;
+    if (ok) {
+        if (e->nft_owner_fd >= 0) { close(e->nft_owner_fd); e->nft_owner_fd = -1; }
+        if (rename(tmp, e->nft_owner_file)) {
+            (void)unlink(tmp);
+        } else {
+            e->nft_owner_journal_lines = 0;
+            (void)nft_owner_open_append_locked(e);
+        }
+    } else {
+        (void)unlink(tmp);
+    }
+}
+static void nft_owner_persist_locked(md_engine *e, unsigned tid, const uint8_t masked[16], unsigned group) {
+    if (!e->nft_owner_file || tid >= e->nft_target_count || group >= e->group_count) return;
+    const nft_target_slot *s = &e->nft_targets[tid];
+    char ip[INET6_ADDRSTRLEN], line[384];
+    if (!inet_ntop(s->ipv6 ? AF_INET6 : AF_INET, masked, ip, sizeof(ip))) return;
+    int ln = snprintf(line, sizeof(line), "+ %s %s %s %s %s\n",
+                      e->groups[group].name, s->family, s->table, s->set, ip);
+    if (ln <= 0 || (size_t)ln >= sizeof(line)) return;
+    int fd = nft_owner_open_append_locked(e);
+    if (fd >= 0 && !nft_owner_write_all(fd, line, (size_t)ln)) {
+        if (++e->nft_owner_journal_lines >= NFT_OWNER_CAP * 2u)
+            nft_owner_rewrite_locked(e);
+    } else {
+        if (e->nft_owner_fd >= 0) { close(e->nft_owner_fd); e->nft_owner_fd = -1; }
+        nft_owner_rewrite_locked(e);
+    }
+}
+static void nft_owner_insert_locked(md_engine *e, unsigned tid, const uint8_t masked[16],
+                                    unsigned bytes, unsigned group, bool persist) {
+    uint8_t bit = (uint8_t)(1u << group);
     size_t free_idx = NFT_OWNER_CAP, oldest_idx = 0;
     uint32_t oldest_touch = UINT32_MAX;
     for (size_t i = 0; i < NFT_OWNER_CAP; i++) {
@@ -745,9 +863,11 @@ static int nft_owner_rr(const md_packet *p, const md_rr *rr, void *arg) {
         }
         if (ent->target_id == (uint8_t)tid && ent->key_bytes == (uint8_t)bytes &&
             !memcmp(ent->key, masked, bytes)) {
+            bool added = !(ent->group_mask & bit);
             ent->group_mask |= bit;
             ent->touch = ++e->nft_owner_touch;
-            return 0;
+            if (persist && added) nft_owner_persist_locked(e, tid, masked, group);
+            return;
         }
         if (ent->touch <= oldest_touch) { oldest_touch = ent->touch; oldest_idx = i; }
     }
@@ -759,6 +879,81 @@ static int nft_owner_rr(const md_packet *p, const md_rr *rr, void *arg) {
     ent->key_bytes = (uint8_t)bytes;
     ent->used = 1;
     ent->touch = ++e->nft_owner_touch;
+    if (persist) nft_owner_persist_locked(e, tid, masked, group);
+}
+static void nft_owner_replay_line_locked(md_engine *e, char *line) {
+    if (line[0] != '+' || line[1] != ' ') return;
+    char gname[GROUP_NAME_MAX + 1], family[8], table[128], set[128], ip[INET6_ADDRSTRLEN], extra;
+    if (sscanf(line + 2, "%16s %7s %127s %127s %45s %c", gname, family, table, set, ip, &extra) != 5) return;
+    unsigned g;
+    for (g = 0; g < e->group_count; g++) if (!strcmp(e->groups[g].name, gname)) break;
+    if (g == e->group_count) return;
+    unsigned tid;
+    for (tid = 0; tid < e->nft_target_count; tid++) {
+        const nft_target_slot *s = &e->nft_targets[tid];
+        if (!strcmp(s->family, family) && !strcmp(s->table, table) && !strcmp(s->set, set)) break;
+    }
+    if (tid == e->nft_target_count) return;
+    const nft_target_slot *s = &e->nft_targets[tid];
+    uint8_t raw[16] = {0}, masked[16];
+    if (inet_pton(s->ipv6 ? AF_INET6 : AF_INET, ip, raw) != 1) return;
+    unsigned bytes = s->ipv6 ? 16u : 4u;
+    mask_key(masked, raw, bytes, s->mask);
+    nft_owner_insert_locked(e, tid, masked, bytes, g, false);
+}
+static void nft_owner_load(md_engine *e) {
+    if (e->check || !e->nft_owner_file || !e->nft_owners || !e->nft_owner_lock_ok) return;
+    int fd = open(e->nft_owner_file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > NFT_OWNER_FILE_MAX) {
+            close(fd);
+            fprintf(stderr, "nft owner: refusing non-regular or oversized file %s\n", e->nft_owner_file);
+        } else {
+            FILE *f = fdopen(fd, "rb");
+            if (f) {
+                char line[400], chunk[4096];
+                size_t used = 0, bytes = 0, rows = 0;
+                bool invalid = false;
+                pthread_mutex_lock(&e->nft_owner_lock);
+                while (rows < NFT_OWNER_ROWS_MAX && bytes < NFT_OWNER_FILE_MAX) {
+                    size_t want = NFT_OWNER_FILE_MAX - bytes;
+                    if (want > sizeof(chunk)) want = sizeof(chunk);
+                    size_t n = fread(chunk, 1, want, f);
+                    bytes += n;
+                    for (size_t i = 0; i < n && rows < NFT_OWNER_ROWS_MAX; i++) {
+                        if (chunk[i] == '\n') {
+                            rows++; line[used] = 0;
+                            if (!invalid && used) nft_owner_replay_line_locked(e, line);
+                            used = 0; invalid = false;
+                        } else if (!chunk[i] || used == sizeof(line) - 1) invalid = true;
+                        else if (!invalid) line[used++] = chunk[i];
+                    }
+                    if (n < want) break;
+                }
+                if (rows < NFT_OWNER_ROWS_MAX && feof(f) && used && !invalid) {
+                    line[used] = 0;
+                    nft_owner_replay_line_locked(e, line);
+                }
+                nft_owner_rewrite_locked(e);
+                pthread_mutex_unlock(&e->nft_owner_lock);
+                fclose(f);
+            } else close(fd);
+        }
+    }
+}
+typedef struct { md_engine *e; unsigned group; const int *tids; } nft_owner_ctx;
+static int nft_owner_rr(const md_packet *p, const md_rr *rr, void *arg) {
+    nft_owner_ctx *ctx = arg;
+    if (rr->section || rr->class_ != 1 || (rr->type != 1 && rr->type != 28)) return 0;
+    unsigned v6 = rr->type == 28 ? 1u : 0u;
+    int tid = ctx->tids[v6];
+    unsigned bytes = v6 ? 16u : 4u;
+    if (tid < 0 || rr->data_len != bytes) return 0;
+    md_engine *e = ctx->e;
+    uint8_t masked[16];
+    mask_key(masked, p->data + rr->data_offset, bytes, e->nft_targets[tid].mask);
+    nft_owner_insert_locked(e, (unsigned)tid, masked, bytes, ctx->group, true);
     return 0;
 }
 static void nft_owner_record(md_engine *e, unsigned group, bool is_tunnel,
@@ -778,11 +973,13 @@ static void nft_owner_release_groups(md_engine *e, uint8_t flush_mask) {
     size_t del_count[NFT_TARGET_SLOTS] = {0};
     size_t del_cap[NFT_TARGET_SLOTS] = {0};
     bool affected[NFT_TARGET_SLOTS] = {0};
+    bool any_removed = false;
     pthread_mutex_lock(&e->nft_owner_lock);
     for (size_t i = 0; i < NFT_OWNER_CAP; i++) {
         nft_owner_entry *ent = &e->nft_owners[i];
         if (!ent->used || !(ent->group_mask & flush_mask)) continue;
         ent->group_mask &= (uint8_t)~flush_mask;
+        any_removed = true;
         if (ent->group_mask) continue;
         unsigned tid = ent->target_id;
         ent->used = 0;
@@ -797,6 +994,7 @@ static void nft_owner_release_groups(md_engine *e, uint8_t flush_mask) {
         }
         memcpy(del_keys[tid][del_count[tid]++], ent->key, 16);
     }
+    if (any_removed && e->nft_owner_file) nft_owner_rewrite_locked(e);
     pthread_mutex_unlock(&e->nft_owner_lock);
     for (size_t tid = 0; tid < e->nft_target_count; tid++) {
         if (!affected[tid]) { free(del_keys[tid]); continue; }
@@ -857,6 +1055,10 @@ static int resolve(md_engine *e, unsigned group, const md_packet *query, md_dns_
 }
 /* refresh=true：后台刷新/prefetch/预热。需要 nft 的组同样经 finalize 写 nft，
  * 使新地址在客户端使用前进入集合；SERVFAIL 不会覆盖仍有效的正向旧答案。 */
+static uint64_t group_deadline_sec(const md_engine *e, unsigned group) {
+    uint32_t ms = e->groups[group].upstream_timeout_ms;
+    return ms <= 5000u ? 5u : (uint64_t)((ms + 999u) / 1000u + 1u);
+}
 static int resolve_ex(md_engine *e, unsigned group, const md_packet *query, md_dns_query *qv, md_packet *response, uint64_t deadline, bool refresh, char *err) {
     if (md_now() >= deadline) { qv->stats_error = MD_SE_DEADLINE; return fail(err, "query execution deadline exceeded"); }
     upstream_group *ug = &e->groups[group].upstream;
@@ -864,7 +1066,7 @@ static int resolve_ex(md_engine *e, unsigned group, const md_packet *query, md_d
     if (!view) { qv->stats_error = MD_SE_MEMORY; return fail(err, "out of memory for DNS view"); }
     md_trace_mark(MD_T_UP_SEND);
     int rc = md_forward_q(ug->items, ug->count, ug->concurrent, query, qv, response, view, err);
-    if (rc) qv->stats_error = strstr(err, "upstream query timed out after 5 seconds") ? MD_SE_UPSTREAM_TIMEOUT : MD_SE_UPSTREAM;
+    if (rc) qv->stats_error = strstr(err, "upstream query timed out") ? MD_SE_UPSTREAM_TIMEOUT : MD_SE_UPSTREAM;
     md_trace_mark(MD_T_UP_RECV);
     /* md_forward_view 只交出已校验的响应；防御性地在 view 缺失时重新解析。 */
     if (response->len && (!view->valid || view->len != response->len) && md_dns_view_parse(response, view, err)) {
@@ -893,7 +1095,7 @@ static int resolve_ex(md_engine *e, unsigned group, const md_packet *query, md_d
             if (!rc) nft_owner_record(e, group, is_tunnel, response, view);
             else qv->stats_error = MD_SE_NFT;
         }
-        if (ttl_ok && response->len && e->cache) {
+        if (ttl_ok && response->len && e->cache && e->groups[group].cache_enabled) {
             md_cache_put_opts po = { group, e->override_count ? stale_for(e, qv) : -1, refresh, qv->cache_epoch ? qv->cache_epoch : cur };
             (void)md_cache_put_ex(e->cache, query, qv, response, view, md_now(), &po);
         }
@@ -911,7 +1113,7 @@ static void *refresh_thread(void *opaque) {
     int rc = -1;
     bool accepted = false, ok = false;
     if (response) {
-        rc = resolve_ex(job->engine, job->group, &job->query, &job->qv, response, md_now() + 5, true, err);
+        rc = resolve_ex(job->engine, job->group, &job->query, &job->qv, response, md_now() + group_deadline_sec(job->engine, job->group), true, err);
         md_dns_view *view = md_dns_view_scratch();
         if (response->len >= 12 && view && view->valid && view->len == response->len) {
             unsigned rcode = md_dns_view_rcode(response, view);
@@ -1081,11 +1283,12 @@ static bool warm_line(md_engine *e, const char *line, md_packet *q, md_packet *r
     md_dns_query qv; char err[MD_ERROR_SIZE];
     if (md_dns_query_parse(q, &qv, err)) return false;
     unsigned group = route_group(e, 0, &qv);
+    if (!e->groups[group].cache_enabled) return false;
     if (e->groups[group].filter_aaaa && qv.q.type == 28 && qv.q.class_ == 1) return false;
     if (md_cache_get_ex(e->cache, q, &qv, probe, NULL, md_now(), group, 0, NULL) == 1) return false;
     if (maintenance_wait(e, pace)) return true;
     r->len = 0; ++*done;
-    (void)resolve_ex(e, group, q, &qv, r, md_now() + 5, true, err);
+    (void)resolve_ex(e, group, q, &qv, r, md_now() + group_deadline_sec(e, group), true, err);
     md_cache_count(e->cache, group, MD_CS_WARM);
     return false;
 }
@@ -1155,6 +1358,7 @@ md_engine *md_engine_load(const char *path, bool check, char *err) {
     md_engine *e = calloc(1, sizeof(*e));
     if (!e) { config_error(err, path, 1, "out of memory"); return NULL; }
     e->check = check;
+    e->nft_owner_fd = -1;
     if (pthread_mutex_init(&e->lock, NULL)) { free(e); config_error(err, path, 1, "cannot initialize engine mutex"); return NULL; }
     config *c = calloc(1, sizeof(*c));
     if (!c) { md_engine_free(e); config_error(err, path, 1, "out of memory"); return NULL; }
@@ -1177,6 +1381,7 @@ md_engine *md_engine_load(const char *path, bool check, char *err) {
 int md_engine_start(md_engine *e, char *err) {
     if (!e || e->check || !e->wake_ok || e->stopping) return fail(err, "engine is not ready to start");
     if (e->runtime_started) return 0;
+    nft_owner_load(e);
     if (md_stats_start(e->stats, err)) return -1;
     if (e->cache && (e->warm_file || e->stats_interval || e->keep_count)) {
         int rc = md_thread_create(&e->maintenance, maintenance_thread, e);
@@ -1313,6 +1518,10 @@ unsigned md_engine_dispatch_q(md_engine *e, size_t entry, const md_packet *q, md
     if (!md_dns_query_ok(q, qv) && md_dns_query_parse(q, qv, err)) return MD_LANE_CACHED;
     unsigned group = route_group(e, entry, qv);
     if (filter_aaaa_reply(e, group, q, qv, r)) return MD_LANE_REPLY;
+    if (!e->groups[group].cache_enabled) {
+        qv->stats_cache = 0; qv->cache_memo = 0;
+        return 1u + group;
+    }
     /* 只有无需写 nft 的新鲜命中在此回复；需要写 nft 的组仅探测状态，
      * 由 worker 的 md_engine_query 解析唯一一次。 */
     bool writes_nft = qv->route == 2 || e->groups[group].nft != NULL;
@@ -1326,7 +1535,7 @@ unsigned md_engine_dispatch_q(md_engine *e, size_t entry, const md_packet *q, md
                               MD_CACHE_COUNT | MD_CACHE_CLAIM, &info);
     qv->stats_cache = e->cache ? (hit == 2 ? 3 : hit == 1 ? 2 : 1) : 0;
     if (e->cache) qv->cache_memo = info.prefetch_due ? 1 : 0;
-    if (hit == 1 && !writes_nft && !info.prefetch_due && !finalize(e, group, r, view, qv, md_now() + 5, err)) {
+    if (hit == 1 && !writes_nft && !info.prefetch_due && !finalize(e, group, r, view, qv, md_now() + group_deadline_sec(e, group), err)) {
         md_trace_flag(MD_TF_HIT_FRESH); return MD_LANE_REPLY;
     }
     r->len = 0;
@@ -1347,13 +1556,22 @@ int md_engine_query_q(md_engine *e, size_t entry, const md_packet *q, md_dns_que
     r->len = 0;
     if (!e || !q || !qv || !valid_entry(e, entry)) return fail(err, "invalid fixed splitter entry/query");
     if (e->check) return fail(err, "checked configuration cannot execute queries");
-    uint64_t deadline = md_now() + 5;
     if (!md_dns_query_ok(q, qv) && md_dns_query_parse(q, qv, err)) return -1;
     unsigned group = route_group(e, entry, qv);
+    uint64_t deadline = md_now() + group_deadline_sec(e, group);
     if (filter_aaaa_reply(e, group, q, qv, r)) return 0;
+    qv->stats_error = 0;
+    if (!e->groups[group].cache_enabled) {
+        qv->stats_cache = 0; qv->cache_memo = 0;
+        qv->cache_epoch = md_engine_group_epoch(e, group);
+        md_trace_mark(MD_T_ENGINE0);
+        int rc = resolve(e, group, q, qv, r, deadline, err);
+        md_trace_mark(MD_T_ENGINE1);
+        if (!rc && !r->len) return fail(err, "upstream completed without a response");
+        return rc;
+    }
     md_dns_view *view = md_dns_view_scratch();
     if (!view) { qv->stats_error = MD_SE_MEMORY; return fail(err, "out of memory for DNS view"); }
-    qv->stats_error = 0;
     md_trace_mark(MD_T_ENGINE0);
     md_cache_hit info; bool counted = qv->cache_memo >= 0;
     qv->cache_epoch = md_engine_group_epoch(e, group);
@@ -1403,6 +1621,8 @@ void md_engine_free(md_engine *e) {
         if (e->groups[g].commit_lock_ok) pthread_rwlock_destroy(&e->groups[g].commit_lock);
     }
     free(e->nft_owners);
+    if (e->nft_owner_fd >= 0) close(e->nft_owner_fd);
+    free(e->nft_owner_file);
     if (e->nft_owner_lock_ok) pthread_mutex_destroy(&e->nft_owner_lock);
     md_domain_free(e->tunnel); md_cache_free(e->cache); md_nft_free(e->tunnel_nft);
     free(e->listeners);

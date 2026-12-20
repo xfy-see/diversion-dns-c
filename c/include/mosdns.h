@@ -207,6 +207,7 @@ size_t md_cache_hot_names(md_cache *c, char *out, size_t out_size, size_t max);
 typedef struct {
     struct sockaddr_storage address; socklen_t address_len;
     bool tcp; uint32_t so_mark; char bind_device[64]; char tag[128];
+    uint32_t udp_retry_ms, timeout_ms;
 } md_upstream;
 int md_parse_address(const char *s, unsigned default_port, struct sockaddr_storage *a,
                      socklen_t *len, char *err);
