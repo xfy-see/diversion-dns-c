@@ -314,6 +314,7 @@ bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, co
         found = true; ttl_count++;
     }
     unsigned rcode = md_dns_view_rcode(r, rv);
+    uint64_t hash = hash_key(key, len);
     uint32_t ttl; uint64_t retention; bool positive = false;
     /* NXDOMAIN 留存 30 秒，SERVFAIL 留存 5 秒；无答案的 NOERROR
      * 最多留存 300 秒，且不延长 stale。正向答案可按配置留存 stale：
@@ -337,7 +338,6 @@ bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, co
             else retention = (uint64_t)ttl + (uint64_t)(stale > 0 ? stale : 0);
         }
     } else return false;
-    uint64_t hash = hash_key(key, len);
     /* The upstream may legally change question-name case. Keep the existing
      * byte-exact cache policy, but revoke old data for this valid replacement
      * rather than treating it as a mismatched or failed response. */

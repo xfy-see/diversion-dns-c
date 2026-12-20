@@ -870,11 +870,17 @@ static int resolve_ex(md_engine *e, unsigned group, const md_packet *query, md_d
     if (response->len && (!view->valid || view->len != response->len) && md_dns_view_parse(response, view, err)) {
         qv->stats_error = MD_SE_RESPONSE; response->len = 0; return -1;
     }
-    if (md_now() >= deadline) { qv->stats_error = MD_SE_DEADLINE; return fail(err, "query execution deadline exceeded"); }
+    bool ttl_ok = true;
     if (response->len && md_dns_normalize_ttl_view_cap(response, view, e->groups[group].max_ttl, err)) {
-        qv->stats_error = MD_SE_RESPONSE; return -1;
+        qv->stats_error = MD_SE_RESPONSE;
+        ttl_ok = false;
+        if (!rc) rc = -1;
     }
-    if (response->len) qv->stats_rcode = md_dns_view_rcode(response, view);
+    if (response->len && ttl_ok) qv->stats_rcode = md_dns_view_rcode(response, view);
+    if (!rc && md_now() >= deadline) {
+        qv->stats_error = MD_SE_DEADLINE;
+        rc = fail(err, "query execution deadline exceeded");
+    }
     md_trace_mark(MD_T_NFT0);
     bool is_tunnel = qv->route == 2;
     md_nft *target = is_tunnel ? e->tunnel_nft : e->groups[group].nft;
@@ -887,7 +893,7 @@ static int resolve_ex(md_engine *e, unsigned group, const md_packet *query, md_d
             if (!rc) nft_owner_record(e, group, is_tunnel, response, view);
             else qv->stats_error = MD_SE_NFT;
         }
-        if (response->len && e->cache) {
+        if (ttl_ok && response->len && e->cache) {
             md_cache_put_opts po = { group, e->override_count ? stale_for(e, qv) : -1, refresh, qv->cache_epoch ? qv->cache_epoch : cur };
             (void)md_cache_put_ex(e->cache, query, qv, response, view, md_now(), &po);
         }
