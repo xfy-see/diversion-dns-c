@@ -32,6 +32,12 @@ static int test_nft_apply_view(md_nft *, const md_packet *, const md_dns_view *,
 #undef md_nft_apply_view
 #undef md_now
 
+#if defined(__GNUC__) || defined(__clang__)
+#define TEST_NOINLINE __attribute__((noinline))
+#else
+#define TEST_NOINLINE
+#endif
+
 static char test_directory[256], test_rules[512], test_config[512];
 static atomic_uint_fast64_t test_clock;
 static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -82,7 +88,7 @@ static size_t test_name(uint8_t *wire, const char *name) {
     }
     wire[used++] = 0; return used;
 }
-static md_packet test_question(const char *name, uint16_t type, uint16_t flags) {
+TEST_NOINLINE static md_packet test_question(const char *name, uint16_t type, uint16_t flags) {
     md_packet q = {0}; md_write16(q.data, 1234); md_write16(q.data+2, flags); md_write16(q.data+4, 1);
     q.len = 12 + test_name(q.data+12, name); md_write16(q.data+q.len, type); md_write16(q.data+q.len+2, 1); q.len += 4;
     return q;
@@ -167,12 +173,12 @@ static int test_nft_apply(md_nft *nft, const md_packet *r, char *err) {
     if (failed) { snprintf(err, MD_ERROR_SIZE, "injected nft update failure"); return -1; }
     atomic_fetch_add(&test_clock, test_nft_advance); return 0;
 }
-static md_packet test_resolve(md_engine *e, md_packet *q) {
+TEST_NOINLINE static md_packet test_resolve(md_engine *e, md_packet *q) {
     md_packet r = {0}; char err[MD_ERROR_SIZE] = {0};
     if (md_engine_query(e, 0, q, &r, err)) { fprintf(stderr, "query failed: %s\n", err); abort(); }
     assert(md_dns_response_matches(q, &r)); return r;
 }
-static void test_split_and_cnames(void) {
+TEST_NOINLINE static void test_split_and_cnames(void) {
     test_reset(); md_engine *e = test_engine("", true);
     const char *names[] = {"www.cn", "exact.test", "sub.exact.test", "badcn", "a-needle.test", "asset-12.test", "alias.cn", "alias.foreign.test"};
     const bool cn[] = {true,true,false,false,true,true,true,false};
@@ -188,7 +194,7 @@ static void test_split_and_cnames(void) {
     assert(test_last_concurrent[0] == 1 && test_last_concurrent[1] == 1);
     md_engine_free(e);
 }
-static void test_cache_keeps_nft(void) {
+TEST_NOINLINE static void test_cache_keeps_nft(void) {
     test_reset(); md_engine *e = test_engine("", true);
     for (unsigned ipv6 = 0; ipv6 < 2; ++ipv6) {
         md_packet q = test_question(ipv6 ? "cache-v6.cn" : "cache-v4.cn", ipv6 ? 28 : 1, 0x0100);
@@ -219,7 +225,7 @@ static void test_cache_keeps_nft(void) {
     assert(test_calls[0] == 2 && test_calls[1] == 1 && test_nft_calls == 4);
     free(d); md_engine_free(e);
 }
-static void test_negative_and_isolation(void) {
+TEST_NOINLINE static void test_negative_and_isolation(void) {
     test_reset(); md_engine *e = test_engine("", true);
     md_packet q = test_question("nx.cn", 1, 0x0100), r = test_resolve(e, &q);
     assert((md_read16(r.data+2)&15) == 3 && !md_read16(r.data+6));
@@ -240,7 +246,7 @@ static void test_negative_and_isolation(void) {
     e = test_engine("", true); q = test_question("flags.cn", 1, 0x0100); (void)test_resolve(e, &q);
     assert(test_calls[0] == before+9); md_engine_free(e);
 }
-static void test_disabled_cache_and_group_options(void) {
+TEST_NOINLINE static void test_disabled_cache_and_group_options(void) {
     test_reset(); md_engine *e = test_engine("cache_size=0\ncn_mark=0xffffffff\nforeign_mark=42\ncn_interface=cn0\nforeign_interface=foreign0\ncn_concurrent=3\nforeign_concurrent=2\ncn_upstream=tcp://127.0.0.1:5311\nforeign_upstream=127.0.0.1:5312\n", true);
     md_packet q = test_question("twice.cn", 1, 0x0100); (void)test_resolve(e, &q); (void)test_resolve(e, &q);
     assert(test_calls[0] == 2 && test_nft_calls == 2);
@@ -251,7 +257,7 @@ static void test_disabled_cache_and_group_options(void) {
     assert(test_last_mark[0] == UINT32_MAX && test_last_mark[1] == 42);
     assert(!strcmp(test_last_device[0], "cn0") && !strcmp(test_last_device[1], "foreign0")); md_engine_free(e);
 }
-static void test_failures_and_entry(void) {
+TEST_NOINLINE static void test_failures_and_entry(void) {
     test_reset(); md_engine *e = test_engine("", true); char err[MD_ERROR_SIZE];
     md_packet q = test_question("failure.cn", 1, 0x0100), r = {0};
     test_forward_fails = true; assert(md_engine_query(e, 0, &q, &r, err)); assert(strstr(err, "upstream"));
@@ -269,7 +275,7 @@ static void test_failures_and_entry(void) {
     unsigned before = test_nft_calls; (void)test_resolve(e, &q); assert(test_nft_calls == before); md_engine_free(e);
     e = md_engine_load(test_config, true, err); assert(e); assert(md_engine_query(e, 0, &q, &r, err) && !r.len); md_engine_free(e);
 }
-static void test_deadlines_and_null_errors(void) {
+TEST_NOINLINE static void test_deadlines_and_null_errors(void) {
     test_reset(); md_engine *e = test_engine("", true); char err[MD_ERROR_SIZE];
     md_packet q = test_question("forward-deadline.cn", 1, 0x0100), r = {0};
     test_forward_advance = 5;
@@ -294,7 +300,7 @@ static void test_deadlines_and_null_errors(void) {
     assert(!md_engine_load("/definitely/missing/fixed-test.conf", true, NULL));
     md_engine_free(e);
 }
-static void test_lazy_refresh(void) {
+TEST_NOINLINE static void test_lazy_refresh(void) {
     test_reset(); test_ttl = 1; md_engine *e = test_engine("cache_lazy_ttl=30\n", true);
     md_packet q = test_question("lazy.cn", 1, 0x0100); (void)test_resolve(e, &q);
     atomic_store(&test_clock, 102); pthread_mutex_lock(&test_lock); test_refresh_block = true; pthread_mutex_unlock(&test_lock);
@@ -329,7 +335,7 @@ static uint32_t test_answer_ttl(const md_packet *r) {
     md_question parsed; char err[MD_ERROR_SIZE]; assert(!md_dns_question(r, &parsed, err));
     return md_read32(r->data + parsed.end + 6);
 }
-static void test_stale_refresh_failure(void) {
+TEST_NOINLINE static void test_stale_refresh_failure(void) {
     test_reset(); test_ttl = 10; md_engine *e = test_engine("cache_stale_ttl=60\n", true);
     md_packet q = test_question("keep.foreign.test", 1, 0x0100), r = test_resolve(e, &q);
     assert(test_calls[1] == 1 && r.data[r.len-1] == 9 && test_answer_ttl(&r) == 10);
@@ -370,7 +376,7 @@ static void test_stale_refresh_failure(void) {
     (void)test_resolve(e, &q); atomic_store(&test_clock, 280); (void)test_resolve(e, &q); assert(test_calls[0] == before + 2);
     md_engine_free(e);
 }
-static void test_stale_override(void) {
+TEST_NOINLINE static void test_stale_override(void) {
     test_reset(); test_ttl = 10;
     char rules[600], extra[1400]; snprintf(rules, sizeof(rules), "%s/ddns.txt", test_directory);
     test_write(rules, "full:ddns.foreign.test\n");
@@ -387,7 +393,7 @@ static void test_stale_override(void) {
     unsigned before = test_calls[1]; r = test_resolve(e, &d); assert(test_calls[1] == before + 1 && test_answer_ttl(&r) == 10);
     md_engine_free(e); assert(!unlink(rules));
 }
-static void test_prefetch(void) {
+TEST_NOINLINE static void test_prefetch(void) {
     test_reset(); test_ttl = 100; md_engine *e = test_engine("cache_prefetch_percent=10\ncache_prefetch_max=1\n", true);
     md_packet q = test_question("pf.foreign.test", 1, 0x0100), *d = calloc(1, sizeof(*d)), r; char err[MD_ERROR_SIZE];
     assert(d); (void)test_resolve(e, &q); assert(test_calls[1] == 1);
@@ -423,7 +429,7 @@ static void test_prefetch(void) {
     assert(test_nft_calls == 5); /* a.cn: miss + hit + 2 hits at 195 + 1 prefetch resolve */
     free(d);
 }
-static void test_counters_and_bypass(void) {
+TEST_NOINLINE static void test_counters_and_bypass(void) {
     test_reset(); md_engine *e = test_engine("", true); char err[MD_ERROR_SIZE];
     md_packet *d = calloc(1, sizeof(*d)), r; assert(d);
     md_packet q = test_question("count.cn", 1, 0x0100); md_dns_query qv = { .valid = false };
@@ -441,7 +447,7 @@ static void test_counters_and_bypass(void) {
 static size_t test_read_file(const char *path, char *out, size_t size) {
     FILE *f = fopen(path, "rb"); assert(f); size_t n = fread(out, 1, size - 1, f); out[n] = 0; assert(!fclose(f)); return n;
 }
-static void test_warm_file(void) {
+TEST_NOINLINE static void test_warm_file(void) {
     test_reset(); char warm[600], extra[1400], text[8192];
     snprintf(warm, sizeof(warm), "%s/warm.txt", test_directory);
     snprintf(extra, sizeof(extra), "cache_warm_file=%s\ncache_warm_qps=100\n", warm);
@@ -469,7 +475,7 @@ static void test_warm_file(void) {
     assert(test_calls[0] + test_calls[1] == 2); /* only the two valid names were prewarmed */
     md_engine_free(e); assert(!unlink(warm));
 }
-static void test_warm_lifecycle(void) {
+TEST_NOINLINE static void test_warm_lifecycle(void) {
     test_reset(); char warm[600], extra[1400], text[8192], err[MD_ERROR_SIZE];
     snprintf(warm, sizeof(warm), "%s/warm-lifecycle.txt", test_directory);
     snprintf(extra, sizeof(extra), "cache_warm_file=%s\ncache_warm_qps=100\n", warm);
@@ -487,7 +493,7 @@ static void test_warm_lifecycle(void) {
     test_read_file(warm, text, sizeof(text)); assert(!strcmp(text, original));
     assert(!unlink(warm));
 }
-static void test_tunnel_override(void) {
+TEST_NOINLINE static void test_tunnel_override(void) {
     test_reset(); char rules[600], extra[1800], err[MD_ERROR_SIZE];
     snprintf(rules, sizeof(rules), "%s/tunnel.txt", test_directory);
     test_write(rules, "domain:game.cn\n");
@@ -521,7 +527,7 @@ static void test_tunnel_override(void) {
     (void)test_resolve(e, &cn); assert(test_calls[0] == 1 && test_calls[1] == 0);
     md_engine_free(e); assert(!unlink(rules));
 }
-static void test_multi_group_routing(void) {
+TEST_NOINLINE static void test_multi_group_routing(void) {
     test_reset(); char jp_rules[600], extra[2048], err[MD_ERROR_SIZE], out[128];
     struct { md_packet q, r, q6, qus, qf, qcn; char text[8192]; } *s = calloc(1, sizeof(*s));
     assert(s);
@@ -592,7 +598,7 @@ static void test_multi_group_routing(void) {
     md_engine_free(e); assert(!unlink(jp_rules));
     free(s);
 }
-static void test_dyn_group_max_ttl_and_no_negative(void) {
+TEST_NOINLINE static void test_dyn_group_max_ttl_and_no_negative(void) {
     struct { md_packet q, r, q6; char dyn_rules[600], extra[1400], err[MD_ERROR_SIZE]; } *s = calloc(1, sizeof(*s));
     assert(s);
     test_reset();
