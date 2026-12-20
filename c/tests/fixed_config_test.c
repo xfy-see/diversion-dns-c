@@ -253,8 +253,13 @@ static void multi_group_contract(void) {
         "group.us.mark=0x200\n"
         "group.us.interface=eth0\n"
         "group.us.concurrent=2\n"
-        "group.us.nftset_ipv4=inet,dns,us4,ipv4_addr,32\n",
-        test_dir, rules_path);
+        "group.us.nftset_ipv4=inet,dns,us4,ipv4_addr,32\n"
+        "group.dyn.domain_file=%s\n"
+        "group.dyn.upstream=127.0.0.1:5305\n"
+        "group.dyn.stale_ttl=0\n"
+        "group.dyn.max_ttl=60\n"
+        "group.dyn.cache_negative=0\n",
+        test_dir, rules_path, rules_path);
     accept_config(text);
     /* Up to 6 custom groups allowed; 7th is rejected. */
     size_t used = 0;
@@ -278,6 +283,12 @@ static void multi_group_contract(void) {
         "group.jp.workers=17\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
         "group.jp.stale_ttl=86401\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
         "group.jp.concurrent=4\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.max_ttl=86401\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.max_ttl=-1\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.cache_negative=2\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.max_ttl=60\ngroup.jp.max_ttl=30\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.cache_negative=0\ngroup.jp.cache_negative=1\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "cache_size=0\ngroup.jp.cache_negative=0\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
         "cache_size=0\ngroup.jp.stale_ttl=10\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
         "cache_lazy_ttl=30\ngroup.jp.stale_ttl=10\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
         "group.jp.listen_udp=127.0.0.1:5300\ngroup.jp.upstream=127.0.0.1:5303\n", /* duplicates top-level listener */

@@ -32,9 +32,10 @@ typedef struct cache_entry {
  * 缓存项即使被替换或淘汰，刷新任务仍需成对调用 begin/end。 */
 typedef struct refresh_entry {
     struct refresh_entry *next;
-    /* Pin the answer generation, so an old failed refresh cannot delay/count
-     * a newer foreground answer inserted while that refresh was in flight. */
+    /* Pin the answer generation and group epoch, so an old failed refresh cannot
+     * delay/count a newer foreground answer or cross a group flush boundary. */
     uint64_t hash, generation; size_t key_len;
+    uint32_t epoch;
     uint8_t key[];
 } refresh_entry;
 struct md_cache {
@@ -279,10 +280,18 @@ void md_cache_put_q(md_cache *c, const md_packet *q, const md_dns_query *qv, con
 /* A validated, matching NOERROR/NXDOMAIN answer supersedes the old answer even
  * when it cannot be stored. Never use this path for a malformed/truncated or
  * transient-error response: those do not establish that the old data changed. */
-static void revoke_answer(md_cache *c, const uint8_t *key, size_t len, uint64_t hash) {
+static void revoke_answer(md_cache *c, unsigned group, uint32_t expected_epoch,
+                          const uint8_t *key, size_t len, uint64_t hash) {
     pthread_mutex_lock(&c->lock);
+    if (expected_epoch && group < MD_MAX_GROUPS && expected_epoch != c->group_epoch[group]) {
+        pthread_mutex_unlock(&c->lock);
+        return;
+    }
     cache_entry *old = find_entry(c, key, len, hash);
-    if (old) { ghost_put(c, hash, 0); remove_entry(c, old); }
+    if (old && (!expected_epoch || old->epoch == expected_epoch)) {
+        ghost_put(c, hash, 0);
+        remove_entry(c, old);
+    }
     pthread_mutex_unlock(&c->lock);
 }
 bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, const md_packet *r,
@@ -309,12 +318,19 @@ bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, co
     /* NXDOMAIN 留存 30 秒，SERVFAIL 留存 5 秒；无答案的 NOERROR
      * 最多留存 300 秒，且不延长 stale。正向答案可按配置留存 stale：
      * 旧 lazy_ttl 是自写入起的总留存；stale_ttl 是 TTL 到期后追加的秒数。 */
-    if (rcode == 3) ttl = 30, retention = 30;
-    else if (rcode == 2) ttl = 5, retention = 5;
-    else if (!rcode) {
+    if (rcode == 3) {
+        if (c->o.no_negative_cache[group]) goto not_stored;
+        ttl = 30, retention = 30;
+    } else if (rcode == 2) {
+        if (c->o.no_negative_cache[group]) return false;
+        ttl = 5, retention = 5;
+    } else if (!rcode) {
         ttl = found ? minimum : 0;
-        if (!md_read16(r->data + 6)) { if (ttl > 300) ttl = 300; retention = ttl; }
-        else {
+        if (!md_read16(r->data + 6)) {
+            if (c->o.no_negative_cache[group]) goto not_stored;
+            if (ttl > 300) ttl = 300;
+            retention = ttl;
+        } else {
             positive = true;
             int64_t stale = po && po->stale_ttl >= 0 ? po->stale_ttl : (int64_t)c->o.stale_ttl[group];
             if (c->o.lazy_ttl) retention = c->o.lazy_ttl;
@@ -377,7 +393,7 @@ bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, co
     pthread_mutex_unlock(&c->lock);
     return true;
 not_stored:
-    if (rcode == 0 || rcode == 3) revoke_answer(c, key, len, hash);
+    if (rcode == 0 || rcode == 3) revoke_answer(c, group, expected_epoch, key, len, hash);
     return false;
 }
 /* 兼容入口：自行解析一次 r（堆上 view，避免占用小线程栈）。 */
@@ -471,17 +487,19 @@ bool md_cache_refresh_begin(md_cache *c, const md_packet *q) { return md_cache_r
 static bool refresh_begin(md_cache *c, const md_packet *q, const md_dns_query *qv, uint64_t now, bool timed) {
     if (!c) return false;
     md_dns_query local; qv = query_view(q, qv, &local);
+    unsigned group = qv && qv->cache_group < MD_MAX_GROUPS ? qv->cache_group : MD_CACHE_CN;
     uint8_t key[KEY_SIZE]; size_t len = qv ? make_key_q(q, qv, key) : 0;
     if (!len) return false;
     uint64_t h = hash_key(key, len); size_t i = h & (c->bucket_count - 1); bool ok = false;
     pthread_mutex_lock(&c->lock);
+    uint32_t ep = (qv && qv->cache_epoch) ? qv->cache_epoch : c->group_epoch[group];
     cache_entry *cached = find_entry(c, key, len, h);
-    if (timed && cached && now < cached->retained && now < cached->retry_after) goto done;
+    if (timed && cached && cached->epoch == ep && now < cached->retained && now < cached->retry_after) goto done;
     for (refresh_entry *e = c->refreshes[i]; e; e = e->next)
-        if (e->hash == h && e->key_len == len && !memcmp(e->key, key, len)) goto done;
+        if (e->hash == h && e->key_len == len && e->epoch == ep && !memcmp(e->key, key, len)) goto done;
     if (c->refresh_count < c->capacity) {
         refresh_entry *e = malloc(sizeof(*e) + len);
-        if (e) { e->hash = h; e->key_len = len; e->generation = cached ? cached->generation : 0; memcpy(e->key, key, len);
+        if (e) { e->hash = h; e->key_len = len; e->epoch = ep; e->generation = cached ? cached->generation : 0; memcpy(e->key, key, len);
             e->next = c->refreshes[i]; c->refreshes[i] = e; ++c->refresh_count; ok = true; }
     }
 done:
@@ -498,18 +516,21 @@ void md_cache_refresh_end(md_cache *c, const md_packet *q) { md_cache_refresh_en
 static void refresh_end(md_cache *c, const md_packet *q, const md_dns_query *qv, uint64_t now, bool finished, bool success) {
     if (!c) return;
     md_dns_query local; qv = query_view(q, qv, &local);
+    unsigned group = qv && qv->cache_group < MD_MAX_GROUPS ? qv->cache_group : MD_CACHE_CN;
     uint8_t key[KEY_SIZE]; size_t len = qv ? make_key_q(q, qv, key) : 0;
     if (!len) return;
     uint64_t h = hash_key(key, len); size_t i = h & (c->bucket_count - 1);
     pthread_mutex_lock(&c->lock);
+    uint32_t ep = (qv && qv->cache_epoch) ? qv->cache_epoch : c->group_epoch[group];
     refresh_entry **p = &c->refreshes[i];
     while (*p) {
         refresh_entry *e = *p;
-        if (e->hash == h && e->key_len == len && !memcmp(e->key, key, len)) {
+        if (e->hash == h && e->key_len == len && e->epoch == ep && !memcmp(e->key, key, len)) {
             uint64_t generation = e->generation;
             *p = e->next; free(e); --c->refresh_count;
             cache_entry *cached = find_entry(c, key, len, h);
-            if (finished && cached && cached->positive && now < cached->retained) {
+            if (finished && cached && cached->epoch == ep && c->group_epoch[group] == ep &&
+                cached->positive && now < cached->retained) {
                 if (success) { cached->retry_after = 0; cached->refresh_failures = 0; }
                 else if (cached->generation == generation) {
                     cached->claimed = false;
@@ -537,14 +558,16 @@ void md_cache_refresh_finish(md_cache *c, const md_packet *q, const md_dns_query
 void md_cache_prefetch_cancel(md_cache *c, const md_packet *q, const md_dns_query *qv) {
     if (!c) return;
     md_dns_query local; qv = query_view(q, qv, &local);
+    unsigned group = qv && qv->cache_group < MD_MAX_GROUPS ? qv->cache_group : MD_CACHE_CN;
     uint8_t key[KEY_SIZE]; size_t len = qv ? make_key_q(q, qv, key) : 0;
     if (!len) return;
     uint64_t h = hash_key(key, len); size_t i = h & (c->bucket_count - 1);
     pthread_mutex_lock(&c->lock);
+    uint32_t ep = (qv && qv->cache_epoch) ? qv->cache_epoch : c->group_epoch[group];
     for (refresh_entry *e = c->refreshes[i]; e; e = e->next)
-        if (e->hash == h && e->key_len == len && !memcmp(e->key, key, len)) goto done;
+        if (e->hash == h && e->key_len == len && e->epoch == ep && !memcmp(e->key, key, len)) goto done;
     cache_entry *cached = find_entry(c, key, len, h);
-    if (cached) cached->claimed = false;
+    if (cached && cached->epoch == ep) cached->claimed = false;
 done:
     pthread_mutex_unlock(&c->lock);
 }

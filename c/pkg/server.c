@@ -175,7 +175,10 @@ static void release_job(pool *p, job *j) {
 /* 除 DNS ID 外字节完全相同的查询（问题大小写、标志、EDNS 全同）得到的上游回答
  * 对双方都有效，只需改写 ID；不同写法的查询不合并，避免返回不匹配的报文。 */
 static bool same_query(const job *a, const job *b) {
-    return a->entry == b->entry && a->query.len == b->query.len &&
+    return a->entry == b->entry &&
+           a->qv.cache_group == b->qv.cache_group &&
+           a->qv.cache_epoch == b->qv.cache_epoch &&
+           a->query.len == b->query.len &&
            !memcmp(a->query.data + 2, b->query.data + 2, a->query.len - 2);
 }
 /* 持锁调用：在上游 lane 中查找正在执行的相同查询，找到则把 j 挂为其跟随者。 */
@@ -245,6 +248,11 @@ static void *work(void *arg) {
         if (!l->head) l->tail = NULL;
         uint64_t waited = md_now_ms() - j->queued;
         bool stale = p->queue_timeout && waited >= p->queue_timeout, running = false;
+        if (!stale && j->lane != MD_LANE_CACHED && j->qv.valid) {
+            /* Lock-free atomic read: re-stamp queued job before upstream send/coalescing. */
+            uint32_t cur = md_engine_group_epoch(p->engine, j->qv.cache_group);
+            if (cur) j->qv.cache_epoch = cur;
+        }
         if (!stale && follow_running(l, j)) { pthread_mutex_unlock(&p->lock); continue; }
         if (!stale && j->lane != MD_LANE_CACHED) {
             j->running_next = l->running; l->running = j; running = true;

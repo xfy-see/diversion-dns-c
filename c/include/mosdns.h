@@ -92,6 +92,7 @@ void md_dns_view_copy(md_dns_view *dst, const md_dns_view *src);
 bool md_dns_view_matches(const md_packet *q, const md_question *qq, const md_packet *r, const md_dns_view *rv);
 unsigned md_dns_view_rcode(const md_packet *p, const md_dns_view *v);
 int md_dns_normalize_ttl_view(md_packet *p, md_dns_view *v, char *err);
+int md_dns_normalize_ttl_view_cap(md_packet *p, md_dns_view *v, uint32_t max_ttl, char *err);
 /* 当前线程的堆上 scratch view（线程退出释放）；分配失败返回 NULL。 */
 md_dns_view *md_dns_view_scratch(void);
 #ifdef MD_DNS_COUNT_PASSES
@@ -157,6 +158,7 @@ typedef struct {
     uint32_t lazy_ttl, stale_ttl[MD_MAX_GROUPS], stale_answer_ttl;
     uint64_t max_bytes;
     unsigned foreign_reserve_percent, prefetch_percent;
+    bool no_negative_cache[MD_MAX_GROUPS];
 } md_cache_options;
 md_cache *md_cache_new_ex(size_t capacity, const md_cache_options *o);
 /* Per-group counters. A query is counted once: FRESH/STALE hit, or one miss
@@ -251,6 +253,9 @@ int md_nft_enable_fast(md_nft *n, char *err);
 int md_nft_apply(md_nft *n, const md_packet *r, char *err);
 /* 同 md_nft_apply，复用 r 的 view；view 已完成整包校验，收集阶段不再解析。 */
 int md_nft_apply_view(md_nft *n, const md_packet *r, const md_dns_view *rv, char *err);
+bool md_nft_target_info(const md_nft *n, bool ipv6, char family[5], char table[128], char set[128], unsigned *mask);
+int md_nft_delete_keys(md_nft *n, bool ipv6, const uint8_t (*keys)[16], size_t count, char *err);
+void md_nft_invalidate_cache(md_nft *n);
 /* 只读检查兼容路径的目标集合，interval set 缺少 auto-merge 时向 stderr 告警；
  * 读取失败时静默，不改变内核状态，也不影响返回结果。 */
 void md_nft_audit(const md_nft *n);

@@ -60,15 +60,27 @@ def decode_response(packet: bytes) -> dict:
     _, flags, _, an, ns, ar = struct.unpack_from("!6H", packet)
     _, _, _, offset = parse_question(packet)
     addresses = []
+    ttls = []
+    has_ipv6hint = False
     for index in range(an + ns + ar):
         _, offset = read_name(packet, offset)
-        typ, cls, _, length = struct.unpack_from("!HHIH", packet, offset)
+        typ, cls, ttl, length = struct.unpack_from("!HHIH", packet, offset)
         offset += 10
         data = packet[offset:offset + length]
-        if index < an and cls == 1 and typ in (1, 28):
-            addresses.append(str(ipaddress.ip_address(data)))
+        if index < an and cls == 1:
+            ttls.append(ttl)
+            if typ in (1, 28):
+                addresses.append(str(ipaddress.ip_address(data)))
+            elif typ in (64, 65) and len(data) >= 7 and data[2] == 0:
+                pos = 3
+                while pos + 4 <= len(data):
+                    key, plen = struct.unpack_from("!HH", data, pos)
+                    pos += 4
+                    if key == 6 and plen >= 16:
+                        has_ipv6hint = True
+                    pos += plen
         offset += length
-    return {"rcode": flags & 15, "answers": an, "addresses": addresses}
+    return {"rcode": flags & 15, "answers": an, "addresses": addresses, "ttls": ttls, "has_ipv6hint": has_ipv6hint}
 
 
 def unused_tcp_udp_port() -> int:
@@ -92,9 +104,13 @@ class GroupUpstream:
         self.tag = tag
         self.ipv4 = ipv4
         self.ipv6 = ipv6
+        self.ttl = 60
+        self.rcode = 0
+        self.nodata = False
         self.silent = False
         self.lock = threading.Lock()
         self.queries: list[tuple[str, int]] = []
+        self.holds: dict[str, dict] = {}
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.settimeout(0.05)
@@ -107,12 +123,61 @@ class GroupUpstream:
         with self.lock:
             return sum((name is None or n == name) and (qtype is None or t == qtype) for n, t in self.queries)
 
-    def set_answer(self, ipv4: str | None = None, silent: bool | None = None) -> None:
+    def reset_counts(self) -> None:
+        with self.lock:
+            self.queries.clear()
+
+    def set_answer(self, ipv4: str | None = None, silent: bool | None = None,
+                   ttl: int | None = None, rcode: int | None = None, nodata: bool | None = None) -> None:
         with self.lock:
             if ipv4 is not None:
                 self.ipv4 = ipv4
             if silent is not None:
                 self.silent = silent
+            if ttl is not None:
+                self.ttl = ttl
+            if rcode is not None:
+                self.rcode = rcode
+            if nodata is not None:
+                self.nodata = nodata
+
+    def arm_hold(self, name: str, reply_ipv4: str, reply_ttl: int = 60) -> tuple[threading.Event, threading.Event]:
+        sent = threading.Event()
+        release = threading.Event()
+        with self.lock:
+            self.holds[name.lower()] = {
+                "sent": sent,
+                "release": release,
+                "ipv4": reply_ipv4,
+                "ttl": reply_ttl,
+                "armed": True,
+            }
+        return sent, release
+
+    def _send_reply(self, data: bytes, peer, name: str, qtype: int, qclass: int, end: int,
+                    addr_v4: str, addr_v6: str, ttl: int, rcode: int, nodata: bool) -> None:
+        if rcode != 0:
+            resp = data[:2] + struct.pack("!5H", 0x8180 | (rcode & 15), 1, 0, 0, 0) + data[12:end]
+        elif nodata:
+            resp = data[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 0) + data[12:end]
+        elif qtype in (64, 65):
+            hint = ipaddress.ip_address("2001:db8::99").packed
+            svc = struct.pack("!HBHH", 1, 0, 6, len(hint)) + hint
+            body = b"\xc0\x0c" + struct.pack("!HHIH", qtype, qclass, ttl, len(svc)) + svc
+            resp = data[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + data[12:end] + body
+        else:
+            addr = addr_v6 if qtype == 28 else addr_v4
+            packed = ipaddress.ip_address(addr).packed
+            body = b"\xc0\x0c" + struct.pack("!HHIH", qtype, qclass, ttl, len(packed)) + packed
+            resp = data[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + data[12:end] + body
+        with contextlib.suppress(OSError):
+            self.sock.sendto(resp, peer)
+
+    def _delayed_reply(self, hold: dict, data: bytes, peer, name: str, qtype: int, qclass: int, end: int,
+                       addr_v6: str) -> None:
+        hold["release"].wait(timeout=6.0)
+        if not self.stop.is_set():
+            self._send_reply(data, peer, name, qtype, qclass, end, hold["ipv4"], addr_v6, hold["ttl"], 0, False)
 
     def _serve(self) -> None:
         while not self.stop.is_set():
@@ -126,19 +191,32 @@ class GroupUpstream:
                 name, qtype, qclass, end = parse_question(data)
             except (ValueError, IndexError, struct.error):
                 continue
+            hold = None
             with self.lock:
                 self.queries.append((name, qtype))
                 if self.silent:
                     continue
-                addr = self.ipv6 if qtype == 28 else self.ipv4
-            packed = ipaddress.ip_address(addr).packed
-            body = b"\xc0\x0c" + struct.pack("!HHIH", qtype, qclass, 60, len(packed)) + packed
-            resp = data[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + data[12:end] + body
-            with contextlib.suppress(OSError):
-                self.sock.sendto(resp, peer)
+                h = self.holds.get(name.lower())
+                if h and h["armed"]:
+                    h["armed"] = False
+                    hold = h
+                addr_v4, addr_v6 = self.ipv4, self.ipv6
+                ttl, rcode, nodata = self.ttl, self.rcode, self.nodata
+            if hold is not None:
+                hold["sent"].set()
+                threading.Thread(
+                    target=self._delayed_reply,
+                    args=(hold, data, peer, name, qtype, qclass, end, addr_v6),
+                    daemon=True,
+                ).start()
+                continue
+            self._send_reply(data, peer, name, qtype, qclass, end, addr_v4, addr_v6, ttl, rcode, nodata)
 
     def close(self) -> None:
         self.stop.set()
+        with self.lock:
+            for h in self.holds.values():
+                h["release"].set()
         self.thread.join(2)
         self.sock.close()
 
@@ -217,8 +295,9 @@ class MultiGroupSuite:
 
     @contextlib.contextmanager
     def start_service(self, root: Path, port: int, us_port: int, sock_path: Path, stats_path: Path,
-                      rules: dict[str, Path], queue_timeout_ms: int = 200):
-        conf = root / "config.conf"
+                      rules: dict[str, Path], queue_timeout_ms: int = 200, extra_conf: str = "",
+                      conf_name: str = "config.conf"):
+        conf = root / conf_name
         conf.write_text(
             f"listen_udp=127.0.0.1:{port}\n"
             f"listen_tcp=127.0.0.1:{port}\n"
@@ -246,6 +325,7 @@ class MultiGroupSuite:
             f"queue_timeout_ms={queue_timeout_ms}\n"
             f"stats_file={stats_path}\n"
             f"stats_interval=5\n"
+            + extra_conf
         )
         stderr_path = root / "stderr.log"
         stdout_path = root / "stdout.log"
@@ -391,11 +471,218 @@ class MultiGroupSuite:
             self.require(by_name["jp"]["epoch"] == 3, f"jp epoch expected 3, got {by_name['jp']['epoch']}")
             self.require(by_name["foreign"]["epoch"] == 2, f"foreign epoch expected 2, got {by_name['foreign']['epoch']}")
             self.require(set(stats["cache_groups"]) == {"cn", "foreign", "jp", "us", "nobrand"}, "cache_groups keys")
+
+            self.test_flush_inflight_coalescing_race(root, rules)
+            self.test_flush_background_refresh_race(root, rules)
+            self.test_filter_aaaa_blocks_svcb_https_hints(root, rules)
+            self.test_dyn_group_ttl_cap_and_no_negative_cache(root, rules)
             return {
                 "ok": True,
                 "binary_sha256": hashlib.sha256(self.binary.read_bytes()).hexdigest(),
-                "cases": ["precedence_and_isolation", "filter_aaaa", "flush_epoch", "fault_isolation", "control_socket_safety", "stats_schema"],
+                "cases": [
+                    "precedence_and_isolation",
+                    "filter_aaaa",
+                    "flush_epoch",
+                    "fault_isolation",
+                    "control_socket_safety",
+                    "stats_schema",
+                    "flush_inflight_coalescing_race",
+                    "flush_background_refresh_race",
+                    "filter_aaaa_blocks_svcb_https_hints",
+                    "dyn_group_ttl_cap_and_no_negative_cache",
+                ],
             }
+
+    def _reset_upstreams(self) -> None:
+        defaults = {
+            "cn": "192.0.2.10",
+            "foreign": "198.51.100.20",
+            "jp": "203.0.113.30",
+            "us": "203.0.113.40",
+            "nobrand": "203.0.113.50",
+        }
+        for tag, up in self.upstreams.items():
+            if tag in defaults:
+                up.set_answer(ipv4=defaults[tag], silent=False, ttl=60, rcode=0, nodata=False)
+            up.reset_counts()
+
+    def test_flush_inflight_coalescing_race(self, root: Path, rules: dict[str, Path]) -> None:
+        """P0-01/02: post-flush identical query must never coalesce onto pre-flush in-flight job."""
+        self._reset_upstreams()
+        port = unused_tcp_udp_port()
+        us_port = unused_tcp_udp_port()
+        sock_path = root / "race.sock"
+        stats_path = self.output / "stats-race.json"
+        with self.start_service(root, port, us_port, sock_path, stats_path, rules,
+                                queue_timeout_ms=2000, conf_name="race.conf"):
+            self.require(dns_udp(port, "warm.cn", 1)[0]["addresses"] == ["192.0.2.10"], "warm cn")
+            self.require(dns_udp(port, "warm.foreign.test", 1)[0]["addresses"] == ["198.51.100.20"], "warm foreign")
+            self.require(dns_udp(port, "warm.us.example.test", 1)[0]["addresses"] == ["203.0.113.40"], "warm us")
+            cn_before = self.upstreams["cn"].count("warm.cn", 1)
+            fg_before = self.upstreams["foreign"].count("warm.foreign.test", 1)
+            us_before = self.upstreams["us"].count("warm.us.example.test", 1)
+
+            cases = [(f"race-u{i}.jp.example.test", False, 1) for i in range(1, 6)]
+            cases += [(f"race-t{i}.jp.example.test", True, 1) for i in range(1, 4)]
+            cases += [("race-dbl.jp.example.test", False, 2)]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for name, use_tcp, flushes in cases:
+                    self.upstreams["jp"].set_answer(ipv4="192.0.2.92", ttl=60)
+                    sent, release = self.upstreams["jp"].arm_hold(name, "192.0.2.91", 60)
+                    sender = (lambda n: dns_tcp(port, n, 1, 901, 6.0)) if use_tcp else (lambda n: dns_udp(port, n, 1, 901, 6.0)[0])
+                    sender2 = (lambda n: dns_tcp(port, n, 1, 902, 6.0)) if use_tcp else (lambda n: dns_udp(port, n, 1, 902, 6.0)[0])
+                    fut1 = pool.submit(sender, name)
+                    self.require(sent.wait(2.0), f"upstream did not receive {name}")
+                    for _ in range(flushes):
+                        fl = subprocess.run([str(self.binary), "flush", "-s", str(sock_path), "jp"],
+                                            capture_output=True, text=True, timeout=3)
+                        self.require(fl.returncode == 0 and "ok group=jp" in fl.stdout, f"flush jp failed: {fl.stdout} {fl.stderr}")
+                    fut2 = pool.submit(sender2, name)
+                    time.sleep(0.04)
+                    release.set()
+                    r1 = fut1.result(timeout=6.0)
+                    r2 = fut2.result(timeout=6.0)
+                    self.require(r1["rcode"] == 0 and r1["addresses"] == ["192.0.2.91"], f"old reply mismatch for {name}: {r1}")
+                    self.require(r2["rcode"] == 0 and r2["addresses"] == ["192.0.2.92"],
+                                 f"stale pre-flush answer leaked to post-flush query {name}: {r2}")
+                    jp_cnt = self.upstreams["jp"].count(name, 1)
+                    r3 = sender2(name)
+                    self.require(r3["addresses"] == ["192.0.2.92"], f"post-race cache polluted for {name}: {r3}")
+                    self.require(self.upstreams["jp"].count(name, 1) == jp_cnt, f"expected cache hit for {name}")
+
+            self.require(dns_udp(port, "warm.cn", 1)[0]["addresses"] == ["192.0.2.10"], "cn lost")
+            self.require(dns_udp(port, "warm.foreign.test", 1)[0]["addresses"] == ["198.51.100.20"], "foreign lost")
+            self.require(dns_udp(port, "warm.us.example.test", 1)[0]["addresses"] == ["203.0.113.40"], "us lost")
+            self.require(self.upstreams["cn"].count("warm.cn", 1) == cn_before, "cn refetched after flush jp")
+            self.require(self.upstreams["foreign"].count("warm.foreign.test", 1) == fg_before, "foreign refetched after flush jp")
+            self.require(self.upstreams["us"].count("warm.us.example.test", 1) == us_before, "us refetched after flush jp")
+
+    def test_flush_background_refresh_race(self, root: Path, rules: dict[str, Path]) -> None:
+        """P0-02/03: stale background refresh (positive or TTL=0) finishing after flush cannot overwrite or revoke new cache."""
+        self._reset_upstreams()
+        port = unused_tcp_udp_port()
+        us_port = unused_tcp_udp_port()
+        sock_path = root / "bgrace.sock"
+        stats_path = self.output / "stats-bgrace.json"
+        with self.start_service(root, port, us_port, sock_path, stats_path, rules,
+                                queue_timeout_ms=2000, conf_name="bgrace.conf"):
+            for name, held_ttl in [("bg-pos.jp.example.test", 60), ("bg-zero.jp.example.test", 0)]:
+                self.upstreams["jp"].set_answer(ipv4="192.0.2.90", ttl=1)
+                r0, _ = dns_udp(port, name, 1)
+                self.require(r0["addresses"] == ["192.0.2.90"], f"seed failed for {name}: {r0}")
+                time.sleep(1.3)
+                sent, release = self.upstreams["jp"].arm_hold(name, "192.0.2.91", held_ttl)
+                r_stale, _ = dns_udp(port, name, 1)
+                self.require(r_stale["addresses"] == ["192.0.2.90"], f"expected stale .90 for {name}: {r_stale}")
+                self.require(sent.wait(2.0), f"background refresh did not reach upstream for {name}")
+                self.upstreams["jp"].set_answer(ipv4="192.0.2.92", ttl=60)
+                fl = subprocess.run([str(self.binary), "flush", "-s", str(sock_path), "jp"],
+                                    capture_output=True, text=True, timeout=3)
+                self.require(fl.returncode == 0, f"flush jp failed: {fl.stdout} {fl.stderr}")
+                r_new, _ = dns_udp(port, name, 1)
+                self.require(r_new["addresses"] == ["192.0.2.92"], f"post-flush query failed for {name}: {r_new}")
+                cnt_after_new = self.upstreams["jp"].count(name, 1)
+                release.set()
+                time.sleep(0.15)
+                r_check, _ = dns_udp(port, name, 1)
+                self.require(r_check["addresses"] == ["192.0.2.92"],
+                             f"old bg refresh corrupted cache for {name}: {r_check}")
+                self.require(self.upstreams["jp"].count(name, 1) == cnt_after_new,
+                             f"old bg refresh revoked new cache for {name} (ttl={held_ttl})")
+
+    def test_filter_aaaa_blocks_svcb_https_hints(self, root: Path, rules: dict[str, Path]) -> None:
+        """P1-04: filter_aaaa=1 blocks AAAA(28), SVCB(64), HTTPS(65) over UDP+TCP while preserving A and cn/foreign dual-stack."""
+        self._reset_upstreams()
+        port = unused_tcp_udp_port()
+        us_port = unused_tcp_udp_port()
+        sock_path = root / "svcb.sock"
+        stats_path = self.output / "stats-svcb.json"
+        with self.start_service(root, port, us_port, sock_path, stats_path, rules, conf_name="svcb.conf"):
+            for name, tag in [
+                ("svcb.jp.example.test", "jp"),
+                ("svcb.us.example.test", "us"),
+                ("svcb.claude.example.test", "nobrand"),
+            ]:
+                self.require(dns_udp(port, name, 1)[0]["rcode"] == 0, f"A failed for {name}")
+                for qtype in (28, 64, 65):
+                    ru, _ = dns_udp(port, name, qtype)
+                    rt = dns_tcp(port, name, qtype)
+                    self.require(ru["rcode"] == 0 and ru["answers"] == 0 and not ru["has_ipv6hint"],
+                                 f"UDP type {qtype} leaked for {name}: {ru}")
+                    self.require(rt["rcode"] == 0 and rt["answers"] == 0 and not rt["has_ipv6hint"],
+                                 f"TCP type {qtype} leaked for {name}: {rt}")
+                    self.require(self.upstreams[tag].count(name, qtype) == 0,
+                                 f"filtered type {qtype} hit upstream {tag}")
+            for name in ("dual.cn", "dual.foreign.test"):
+                for qtype in (28, 64, 65):
+                    ru, _ = dns_udp(port, name, qtype)
+                    rt = dns_tcp(port, name, qtype)
+                    self.require(ru["rcode"] == 0 and ru["answers"] == 1, f"UDP type {qtype} blocked for {name}: {ru}")
+                    self.require(rt["rcode"] == 0 and rt["answers"] == 1, f"TCP type {qtype} blocked for {name}: {rt}")
+
+    def test_dyn_group_ttl_cap_and_no_negative_cache(self, root: Path, rules: dict[str, Path]) -> None:
+        """P1-05: dyn group enforces max_ttl=60, keeps short TTL, disables negative caching, and flushes independently."""
+        self._reset_upstreams()
+        dyn_rules = root / "dyn.txt"
+        dyn_rules.write_text("domain:dyn.example.test\n")
+        dyn_up = GroupUpstream("dyn", "198.51.100.70", "2001:db8::70")
+        self.upstreams["dyn"] = dyn_up
+        try:
+            port = unused_tcp_udp_port()
+            us_port = unused_tcp_udp_port()
+            sock_path = root / "dyn.sock"
+            stats_path = self.output / "stats-dyn.json"
+            extra = (
+                f"group.dyn.domain_file={dyn_rules}\n"
+                f"group.dyn.upstream=127.0.0.1:{dyn_up.port}\n"
+                f"group.dyn.filter_aaaa=1\n"
+                f"group.dyn.stale_ttl=0\n"
+                f"group.dyn.max_ttl=60\n"
+                f"group.dyn.cache_negative=0\n"
+                f"group.dyn.workers=1\n"
+            )
+            with self.start_service(root, port, us_port, sock_path, stats_path, rules,
+                                    extra_conf=extra, conf_name="dyn.conf"):
+                dyn_up.set_answer(ipv4="198.51.100.70", ttl=300)
+                r1, _ = dns_udp(port, "long.dyn.example.test", 1)
+                r2, _ = dns_udp(port, "long.dyn.example.test", 1)
+                self.require(r1["rcode"] == 0 and r1["addresses"] == ["198.51.100.70"] and r1["ttls"][0] <= 60,
+                             f"dyn initial TTL not capped: {r1}")
+                self.require(r2["rcode"] == 0 and r2["addresses"] == ["198.51.100.70"] and r2["ttls"][0] <= 60,
+                             f"dyn cached TTL not capped: {r2}")
+                self.require(dyn_up.count("long.dyn.example.test", 1) == 1, "dyn long TTL should be cached")
+
+                dyn_up.set_answer(ipv4="198.51.100.70", ttl=15)
+                rs, _ = dns_udp(port, "short.dyn.example.test", 1)
+                self.require(rs["rcode"] == 0 and 1 <= rs["ttls"][0] <= 15, f"dyn short TTL extended: {rs}")
+
+                for label, rcode, nodata in [("nx", 3, False), ("nd", 0, True), ("sf", 2, False)]:
+                    qname = f"{label}.dyn.example.test"
+                    dyn_up.set_answer(rcode=rcode, nodata=nodata, ttl=60)
+                    a1, _ = dns_udp(port, qname, 1)
+                    a2, _ = dns_udp(port, qname, 1)
+                    self.require(a1["rcode"] == rcode and a2["rcode"] == rcode, f"{label} rcode mismatch: {a1} {a2}")
+                    self.require(dyn_up.count(qname, 1) == 2,
+                                 f"negative reply {label} must not be cached (count={dyn_up.count(qname, 1)})")
+
+                dyn_up.set_answer(ipv4="198.51.100.71", rcode=0, nodata=False, ttl=300)
+                self.require(dns_udp(port, "keep.jp.example.test", 1)[0]["addresses"] == ["203.0.113.30"], "seed jp")
+                self.require(dns_udp(port, "keep.foreign.test", 1)[0]["addresses"] == ["198.51.100.20"], "seed fg")
+                self.require(dns_udp(port, "keep.cn", 1)[0]["addresses"] == ["192.0.2.10"], "seed cn")
+                self.upstreams["jp"].set_answer(ipv4="203.0.113.39")
+                self.upstreams["foreign"].set_answer(ipv4="198.51.100.29")
+                self.upstreams["cn"].set_answer(ipv4="192.0.2.19")
+                fl = subprocess.run([str(self.binary), "flush", "-s", str(sock_path), "dyn"],
+                                    capture_output=True, text=True, timeout=3)
+                self.require(fl.returncode == 0 and "ok group=dyn" in fl.stdout, f"flush dyn failed: {fl.stdout} {fl.stderr}")
+                rd, _ = dns_udp(port, "long.dyn.example.test", 1)
+                self.require(rd["addresses"] == ["198.51.100.71"] and rd["ttls"][0] <= 60, f"dyn not flushed: {rd}")
+                self.require(dns_udp(port, "keep.jp.example.test", 1)[0]["addresses"] == ["203.0.113.30"], "jp flushed by dyn")
+                self.require(dns_udp(port, "keep.foreign.test", 1)[0]["addresses"] == ["198.51.100.20"], "foreign flushed by dyn")
+                self.require(dns_udp(port, "keep.cn", 1)[0]["addresses"] == ["192.0.2.10"], "cn flushed by dyn")
+        finally:
+            self.upstreams.pop("dyn", None)
+            dyn_up.close()
 
 
 def main() -> int:

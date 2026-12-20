@@ -320,7 +320,8 @@ static void nft_warn(unsigned kind, const char *format, ...) {
 /* Wire helper constants are portable for memory tests; bind them to Linux UAPI. */
 _Static_assert(sizeof(struct nlmsghdr) == 16 && sizeof(struct nfgenmsg) == 4 && sizeof(struct nlattr) == 4, "netlink ABI layout");
 _Static_assert(NFNL_SUBSYS_NFTABLES == 10 && NETLINK_NETFILTER == 12 && NFNETLINK_V0 == 0, "netfilter ABI");
-_Static_assert(NFT_MSG_NEWSETELEM == 12 && NFT_MSG_GETGEN == 16 && NFT_MSG_NEWGEN == 15, "nft message ABI");
+_Static_assert(NFT_MSG_NEWSETELEM == 12 && NFT_MSG_DELSETELEM == 14 && NFT_MSG_GETGEN == 16 && NFT_MSG_NEWGEN == 15, "nft message ABI");
+_Static_assert(((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELSETELEM) == 0xA0E, "NFT_MSG_DELSETELEM ABI");
 _Static_assert(NFNL_MSG_BATCH_BEGIN == 16 && NFNL_MSG_BATCH_END == 17 && NFNL_BATCH_GENID == 1, "batch ABI");
 _Static_assert(NLM_F_REQUEST == 1 && NLM_F_ACK == 4 && NLM_F_CREATE == 0x400 && NLA_F_NESTED == 0x8000, "netlink flag ABI");
 _Static_assert(NFTA_SET_ELEM_LIST_TABLE == 1 && NFTA_SET_ELEM_LIST_SET == 2 && NFTA_SET_ELEM_LIST_ELEMENTS == 3 && NFTA_LIST_ELEM == 1 && NFTA_SET_ELEM_KEY == 1 && NFTA_DATA_VALUE == 1 && NFTA_GEN_ID == 1, "nft attribute ABI");
@@ -788,6 +789,168 @@ int md_nft_apply(md_nft *n, const md_packet *r, char *err) {
     if (!view) { snprintf(err, MD_ERROR_SIZE, "allocate DNS view"); return -1; }
     int rc = md_dns_view_parse(r, view, err) ? -1 : md_nft_apply_view(n, r, view, err);
     free(view); return rc;
+}
+bool md_nft_target_info(const md_nft *n, bool ipv6, char family[5], char table[128], char set[128], unsigned *mask) {
+    if (!n) return false;
+    const nft_target *t = ipv6 ? &n->v6 : &n->v4;
+    if (!t->enabled) return false;
+    if (family) memcpy(family, t->family, 5);
+    if (table) memcpy(table, t->table, 128);
+    if (set) memcpy(set, t->set, 128);
+    if (mask) *mask = t->mask;
+    return true;
+}
+void md_nft_invalidate_cache(md_nft *n) {
+#ifdef __linux__
+    if (!n) return;
+    nft_recent_clear(n);
+    if (n->fast) {
+        pthread_mutex_lock(&n->lock);
+        if (!n->active && n->fast) nft_fast_invalidate(n->fast);
+        pthread_mutex_unlock(&n->lock);
+    }
+#else
+    (void)n;
+#endif
+}
+#ifdef __linux__
+static int delete_plain_batch(int fd, uint32_t port, const nft_target *t,
+                              const uint8_t (*keys)[16], size_t count,
+                              uint8_t *wire, uint8_t *receive, uint64_t until,
+                              int *out_errno, char *err) {
+    *out_errno = 0;
+    uint32_t ticket = nft_sequence_ticket();
+    uint32_t gen = 0;
+    if (nft_nl_generation(fd, port, ticket, receive, until, &gen, err)) return -1;
+    md_nl_requests requests;
+    uint8_t family = !strcmp(t->family, "inet") ? 1 : !strcmp(t->family, "ip") ? 2 : 10;
+    if (md_nft_nl_batch_delete_encode(wire, MD_NL_BUFFER_SIZE, &requests, port, ticket + 1,
+                                      family, t->table, t->set, keys, count, t->bytes, gen)) {
+        snprintf(err, MD_ERROR_SIZE, "encode bounded nft delete batch");
+        return -1;
+    }
+    if (nft_nl_send(fd, wire, requests.length, until, err)) return -1;
+    atomic_fetch_add(&nft_stat_transactions, 1);
+    do {
+        size_t length; int kernel_errno = 0;
+        if (nft_nl_receive(fd, receive, MD_NL_BUFFER_SIZE, &length, until, err)) return -1;
+        if (md_nft_nl_ack_consume(&requests, receive, length, &kernel_errno)) {
+            snprintf(err, MD_ERROR_SIZE, "invalid nft delete ACK cohort");
+            return -1;
+        }
+        if (kernel_errno) {
+            *out_errno = kernel_errno;
+            snprintf(err, MD_ERROR_SIZE, "nft delete transaction: %s", strerror(kernel_errno));
+            if (kernel_errno == ERESTART || kernel_errno == EAGAIN || kernel_errno == EBUSY) return NFT_RETRY;
+            return -1;
+        }
+    } while (!md_nft_nl_ack_complete(&requests));
+    return 0;
+}
+static int delete_plain_retry(int fd, uint32_t port, const nft_target *t,
+                              const uint8_t (*keys)[16], size_t count,
+                              uint8_t *wire, uint8_t *receive, uint64_t until, char *err) {
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        int ke = 0;
+        int rc = delete_plain_batch(fd, port, t, keys, count, wire, receive, until, &ke, err);
+        if (rc == 0) return 0;
+        if (rc != NFT_RETRY) {
+            if (ke == ENOENT) {
+                if (count == 1) return 0;
+                /* One or more keys already expired; delete individually so live keys are removed. */
+                for (size_t i = 0; i < count; i++) {
+                    if (delete_plain_retry(fd, port, t, &keys[i], 1, wire, receive, until, err)) return -1;
+                }
+                return 0;
+            }
+            return -1;
+        }
+        nft_retry_backoff(attempt, until);
+    }
+    return -1;
+}
+#if MD_NFT_INTERVAL
+static int delete_interval_keys(const nft_target *t, const uint8_t (*keys)[16], size_t count, uint64_t until, char *err) {
+    const char *binary = nft_binary();
+    if (!binary) { snprintf(err, MD_ERROR_SIZE, "nftset delete requires nft binary"); return -1; }
+    char *output = malloc(NFT_OUTPUT_SIZE);
+    if (!output) { snprintf(err, MD_ERROR_SIZE, "allocate nft delete output"); return -1; }
+    char *argv[] = {(char *)binary, "-f", "-", NULL};
+    int rc = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint8_t bytes[16]; memcpy(bytes, keys[i], t->bytes);
+        unsigned bits = t->mask;
+        for (unsigned b = 0; b < t->bytes; b++) {
+            if (bits >= 8) bits -= 8;
+            else { bytes[b] &= bits ? (uint8_t)(0xffu << (8 - bits)) : 0; bits = 0; }
+        }
+        char addr[INET6_ADDRSTRLEN];
+        if (!inet_ntop(t->bytes == 4 ? AF_INET : AF_INET6, bytes, addr, sizeof(addr))) continue;
+        FILE *file = tmpfile();
+        if (!file) { snprintf(err, MD_ERROR_SIZE, "create nft delete input: %s", strerror(errno)); rc = -1; break; }
+        fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
+        fprintf(file, "delete element %s %s %s { %s/%u }\n", t->family, t->table, t->set, addr, t->mask);
+        fflush(file); rewind(file);
+        char one_err[MD_ERROR_SIZE] = {0};
+        int r = run_nft(binary, argv, fileno(file), output, NFT_OUTPUT_SIZE, until, one_err);
+        atomic_fetch_add(&nft_stat_transactions, 1);
+        fclose(file);
+        if (r && !strstr(output, "No such file or directory") && !strstr(output, "Could not process rule")) {
+            snprintf(err, MD_ERROR_SIZE, "%s", one_err);
+            rc = -1;
+            break;
+        }
+    }
+    free(output);
+    return rc;
+}
+#endif
+#endif
+int md_nft_delete_keys(md_nft *n, bool ipv6, const uint8_t (*keys)[16], size_t count, char *err) {
+    if (!n || !keys || !count) return 0;
+#ifndef __linux__
+    (void)ipv6; (void)err;
+    return 0;
+#else
+    const nft_target *t = ipv6 ? &n->v6 : &n->v4;
+    if (!t->enabled) return 0;
+    nft_recent_clear(n);
+    uint64_t until = milliseconds() + 5000;
+    int fd = -1, rc = -1;
+    uint8_t *wire = malloc(MD_NL_BUFFER_SIZE), *receive = malloc(MD_NL_BUFFER_SIZE);
+    if (!wire || !receive) { snprintf(err, MD_ERROR_SIZE, "allocate nft delete buffers"); goto done; }
+    fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_NETFILTER);
+    if (fd < 0) { snprintf(err, MD_ERROR_SIZE, "open nft delete netlink: %s", strerror(errno)); goto done; }
+    struct sockaddr_nl local = {.nl_family = AF_NETLINK}; socklen_t size = sizeof(local);
+    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) || getsockname(fd, (struct sockaddr *)&local, &size) ||
+        size != sizeof(local) || local.nl_family != AF_NETLINK || !local.nl_pid || local.nl_groups) {
+        snprintf(err, MD_ERROR_SIZE, "bind nft delete netlink: %s", strerror(errno)); goto done;
+    }
+    bool interval = false;
+    if (nft_nl_metadata(fd, local.nl_pid, nft_sequence_ticket(), t, receive, until, &interval, NULL, err)) goto done;
+    if (interval) {
+#if MD_NFT_INTERVAL
+        rc = delete_interval_keys(t, keys, count, until, err);
+#else
+        snprintf(err, MD_ERROR_SIZE, "nftset interval CLI support is disabled in this build");
+        rc = -1;
+#endif
+        goto done;
+    }
+    rc = 0;
+    for (size_t first = 0; first < count; first += MD_NL_CHUNK_KEYS) {
+        size_t nkeys = count - first;
+        if (nkeys > MD_NL_CHUNK_KEYS) nkeys = MD_NL_CHUNK_KEYS;
+        if (delete_plain_retry(fd, local.nl_pid, t, keys + first, nkeys, wire, receive, until, err)) {
+            rc = -1;
+            break;
+        }
+    }
+done:
+    if (fd >= 0) close(fd);
+    free(wire); free(receive);
+    return rc;
+#endif
 }
 /* 销毁前调用方须停止并等待所有使用者，包含排队线程；此处不取消任务。 */
 void md_nft_free(md_nft *n) {

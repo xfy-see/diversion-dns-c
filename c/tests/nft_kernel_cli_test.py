@@ -147,7 +147,7 @@ def main():
     ap.add_argument('--max-p99-ms', type=float, default=200.0)
     ap.add_argument('--only', choices=['cli-external-writers', 'foreign-blackhole-lanes', 'small-thread-stack',
                                        'foreign-lane-recovery', 'tcp-slow-readers', 'tcp-connection-limits',
-                                       'interval-overlap', 'upstream-id-spoof'])
+                                       'interval-overlap', 'upstream-id-spoof', 'multi-group-flush-nft'])
     ap.add_argument('--max-recovery-s', type=float, default=15.0,
                     help='R1: longest tolerated healthy-foreign failure window after a blackhole burst')
     ap.add_argument('--no-assert', action='store_true', help='measure only (for before/after comparisons)')
@@ -542,6 +542,123 @@ nftset_hit_window_ms=0
                         and not result['poisoned_learned'] and rc == 0)
         return result
 
+    def multi_group_flush_nft():
+        # P0-02/03 real-kernel check: epoch-guarded nft writes + exclusive-only flush deletion.
+        class MockUp:
+            def __init__(self, default_ip):
+                self.ip = default_ip
+                self.holds = {}
+                self.lock = threading.Lock()
+                self.closed = False
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.sock.bind(('127.0.0.1', 0))
+                self.port = self.sock.getsockname()[1]
+                threading.Thread(target=self.serve, daemon=True).start()
+            def arm(self, name, ip):
+                sent, rel = threading.Event(), threading.Event()
+                with self.lock:
+                    self.holds[name] = (sent, rel, ip)
+                return sent, rel
+            def reply(self, q, peer, end, ip):
+                data = ipaddress.ip_address(ip).packed
+                pkt = struct.pack('!6H', struct.unpack('!H', q[:2])[0], 0x8180, 1, 1, 0, 0) + q[12:end]
+                pkt += b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 60, 4) + data
+                try: self.sock.sendto(pkt, peer)
+                except OSError: pass
+            def serve(self):
+                while not self.closed:
+                    try: q, peer = self.sock.recvfrom(65535)
+                    except OSError: return
+                    try: name, _, end = decode_question(q)
+                    except (IndexError, UnicodeDecodeError): continue
+                    with self.lock:
+                        h = self.holds.pop(name, None)
+                        ip = self.ip
+                    if h:
+                        sent, rel, held_ip = h
+                        sent.set()
+                        def delayed(q=q, peer=peer, end=end, rel=rel, held_ip=held_ip):
+                            rel.wait(6.0)
+                            if not self.closed: self.reply(q, peer, end, held_ip)
+                        threading.Thread(target=delayed, daemon=True).start()
+                    else:
+                        self.reply(q, peer, end, ip)
+            def close(self):
+                self.closed = True
+                self.sock.close()
+
+        nft(f'''add set inet {table} jp4 {{ type ipv4_addr; flags timeout; timeout 1h; }}
+add set inet {table} shared4 {{ type ipv4_addr; flags timeout; timeout 1h; }}
+add element inet {table} jp4 {{ 192.0.2.88 }}
+''')
+        jp_up, jps_up, us_up = MockUp('192.0.2.93'), MockUp('192.0.2.99'), MockUp('192.0.2.99')
+        (out/'mg-jp.txt').write_text('domain:jp.test\n')
+        (out/'mg-jps.txt').write_text('domain:jps.test\n')
+        (out/'mg-us.txt').write_text('domain:us.test\n')
+        # Short /tmp path keeps AF_UNIX sun_path within POSIX limits.
+        sock_path = Path(f'/tmp/mdmg-kern-{os.getpid()}.sock')
+        sock_path.unlink(missing_ok=True)
+        extra = f'''control_socket={sock_path}
+queue_timeout_ms=2000
+group.jp.domain_file={out}/mg-jp.txt
+group.jp.upstream=127.0.0.1:{jp_up.port}
+group.jp.nftset_ipv4=inet,{table},jp4,ipv4_addr,32
+group.jp.workers=1
+group.jps.domain_file={out}/mg-jps.txt
+group.jps.upstream=127.0.0.1:{jps_up.port}
+group.jps.nftset_ipv4=inet,{table},shared4,ipv4_addr,32
+group.jps.workers=1
+group.us.domain_file={out}/mg-us.txt
+group.us.upstream=127.0.0.1:{us_up.port}
+group.us.nftset_ipv4=inet,{table},shared4,ipv4_addr,32
+group.us.workers=1
+'''
+        a = App('multi-group-flush-nft', cpu='2', extra=extra)
+        try:
+            def flush_grp(g):
+                p = subprocess.run([str(app), 'flush', '-s', str(sock_path), g], capture_output=True, text=True, timeout=5)
+                assert p.returncode == 0, (g, p.stdout, p.stderr)
+            # 1. Ownership deletion: exclusive .93 deleted, external .88 preserved, shared .99 kept until last owner flushed.
+            r_old = query('old.jp.test', raw=True)
+            r_s1 = query('both.jps.test', raw=True)
+            r_s2 = query('both.us.test', raw=True)
+            assert answers(r_old[2]) == ['192.0.2.93'] and answers(r_s1[2]) == ['192.0.2.99'] and answers(r_s2[2]) == ['192.0.2.99']
+            jp4_before, sh4_before = elements('jp4'), elements('shared4')
+            assert {'192.0.2.88', '192.0.2.93'} <= jp4_before and '192.0.2.99' in sh4_before
+            flush_grp('jp')
+            jp4_after_jp = elements('jp4')
+            assert '192.0.2.93' not in jp4_after_jp and '192.0.2.88' in jp4_after_jp
+            flush_grp('jps')
+            sh4_after_jps = elements('shared4')
+            assert '192.0.2.99' in sh4_after_jps
+            flush_grp('us')
+            sh4_after_us = elements('shared4')
+            assert '192.0.2.99' not in sh4_after_us
+            # 2. In-flight flush race: held .91 must neither answer post-flush query nor enter jp4.
+            with jp_up.lock: jp_up.ip = '192.0.2.92'
+            sent, rel = jp_up.arm('race.jp.test', '192.0.2.91')
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(query, 'race.jp.test', 1, 6.0, '127.0.0.1', True, 0x2001)
+                assert sent.wait(2.0), 'held jp query did not reach upstream'
+                flush_grp('jp')
+                f2 = pool.submit(query, 'race.jp.test', 1, 6.0, '127.0.0.1', True, 0x2002)
+                time.sleep(0.05)
+                rel.set()
+                res1, res2 = f1.result(timeout=6.0), f2.result(timeout=6.0)
+            time.sleep(0.1)
+            jp4_race = elements('jp4')
+            ans1, ans2 = answers(res1[2]), answers(res2[2])
+            ok = (ans1 == ['192.0.2.91'] and ans2 == ['192.0.2.92']
+                  and '192.0.2.91' not in jp4_race and '192.0.2.92' in jp4_race
+                  and '192.0.2.88' in jp4_race)
+            return {'ok': ok, 'jp4_after_jp': sorted(jp4_after_jp), 'sh4_after_jps': sorted(sh4_after_jps),
+                    'sh4_after_us': sorted(sh4_after_us), 'ans1': ans1, 'ans2': ans2, 'jp4_race': sorted(jp4_race)}
+        finally:
+            rc = a.stop()
+            jp_up.close(); jps_up.close(); us_up.close()
+            sock_path.unlink(missing_ok=True)
+            assert rc == 0, f'multi-group-flush-nft exited {rc}'
+
     complete = False
     try:
         run_check('cli-external-writers', cli_external_writers)
@@ -552,6 +669,7 @@ nftset_hit_window_ms=0
         run_check('tcp-connection-limits', tcp_connection_limits)
         run_check('interval-overlap', interval_overlap)
         run_check('upstream-id-spoof', upstream_id_spoof)
+        run_check('multi-group-flush-nft', multi_group_flush_nft)
         complete = True
     finally:
         cn_up.close(); foreign_up.close()

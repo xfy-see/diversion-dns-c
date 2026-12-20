@@ -114,6 +114,23 @@ static inline int md_nft_nl_batch_timed_encode(uint8_t *out,size_t cap,md_nl_req
 static inline int md_nft_nl_batch_encode(uint8_t *out,size_t cap,md_nl_requests *r,uint32_t port,uint32_t seq,uint8_t family,const char *table,const char *set,const uint8_t (*keys)[16],size_t count,unsigned key_bytes,uint32_t generation) {
     return md_nft_nl_batch_timed_encode(out,cap,r,port,seq,family,table,set,keys,count,key_bytes,generation,NULL);
 }
+/* Atomic GENID-guarded DELSETELEM batch (0xA0E, flags NLM_F_REQUEST|NLM_F_ACK). */
+static inline int md_nft_nl_batch_delete_encode(uint8_t *out,size_t cap,md_nl_requests *r,uint32_t port,uint32_t seq,uint8_t family,const char *table,const char *set,const uint8_t (*keys)[16],size_t count,unsigned key_bytes,uint32_t generation) {
+    md_nl_set_keys g={family,table,set,keys,count,key_bytes,NULL};
+    if(!out||!r||!port||!seq||seq>UINT32_MAX-MD_NL_MAX_REQUESTS||!generation||!md_nl_set_keys_valid(&g))return -1;
+    memset(r,0,sizeof(*r));r->wire=out;r->port=port;md_nl_writer w={out,cap,0};size_t at;uint8_t gen[4];md_nl_be32(gen,generation);
+    if(md_nl_message_start(&w,r,16,1,seq++,0,10,&at)||md_nl_attr(&w,1,gen,4))return -1;
+    md_nl_message_end(&w,at);
+    for(size_t first=0;first<g.count;first+=MD_NL_CHUNK_KEYS){
+        size_t elements;if(md_nl_message_start(&w,r,0xA0E,0x005,seq++,g.family,0,&at)||md_nl_attr(&w,1,g.table,strlen(g.table)+1)||md_nl_attr(&w,2,g.set,strlen(g.set)+1)||md_nl_nested_start(&w,3,&elements))return -1;
+        size_t end=first+MD_NL_CHUNK_KEYS;if(end>g.count)end=g.count;
+        for(size_t i=first;i<end;++i){size_t elem,key;if(md_nl_nested_start(&w,1,&elem)||md_nl_nested_start(&w,1,&key)||md_nl_attr(&w,1,g.keys[i],g.key_bytes)||md_nl_nested_end(&w,key)||md_nl_nested_end(&w,elem))return -1;}
+        if(md_nl_nested_end(&w,elements))return -1;
+        md_nl_message_end(&w,at);
+    }
+    if(md_nl_message_start(&w,r,17,1,seq,0,10,&at))return -1;
+    md_nl_message_end(&w,at);r->length=w.length;return 0;
+}
 static inline int md_nft_nl_getset_encode(uint8_t *out,size_t cap,md_nl_requests *r,uint32_t port,uint32_t seq,uint8_t family,const char *table,const char *set) {
     if(!out||!r||!port||!seq||!md_nl_identifier(table)||!md_nl_identifier(set)||(family!=1&&family!=2&&family!=10))return -1;
     memset(r,0,sizeof(*r));r->wire=out;r->port=port;md_nl_writer w={out,cap,0};size_t at;

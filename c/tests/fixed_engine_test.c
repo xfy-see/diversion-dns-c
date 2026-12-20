@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE
 #include "mosdns.h"
+#include "nft_netlink.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <pthread.h>
@@ -554,10 +555,24 @@ static void test_multi_group_routing(void) {
     /* Fresh hit in jp replies directly in event loop (no nft). */
     qv.valid = false;
     assert(md_engine_dispatch_q(e, 0, &s->q, &qv, &s->r) == MD_LANE_REPLY && s->r.len);
-    /* filter_aaaa=1 on jp returns synthetic empty NOERROR without upstream. */
-    s->q6 = test_question("api.jp.cn", 28, 0x0100); qv.valid = false;
-    assert(md_engine_dispatch_q(e, 0, &s->q6, &qv, &s->r) == MD_LANE_REPLY && qv.aaaa_filtered);
-    assert((md_read16(s->r.data + 2) & 15) == 0 && md_read16(s->r.data + 6) == 0 && test_calls[2] == 1);
+    /* filter_aaaa=1 on jp returns synthetic empty NOERROR for AAAA(28), SVCB(64), HTTPS(65). */
+    const uint16_t ftypes[] = { 28, 64, 65 };
+    for (size_t i = 0; i < 3; i++) {
+        s->q6 = test_question("api.jp.cn", ftypes[i], 0x0100); qv.valid = false;
+        assert(md_engine_dispatch_q(e, 0, &s->q6, &qv, &s->r) == MD_LANE_REPLY && qv.aaaa_filtered);
+        assert((md_read16(s->r.data + 2) & 15) == 0 && md_read16(s->r.data + 6) == 0 && test_calls[2] == 1);
+    }
+    /* Verify md_nft_nl_batch_delete_encode emits DELSETELEM (0xA0E) without NLM_F_CREATE (0x400). */
+    {
+        uint8_t *wire = calloc(1, MD_NL_BUFFER_SIZE); assert(wire);
+        uint8_t key[1][16] = {{ 192, 0, 2, 93 }};
+        md_nl_requests req;
+        assert(!md_nft_nl_batch_delete_encode(wire, MD_NL_BUFFER_SIZE, &req, 123, 10, 1, "dns", "jp4", key, 1, 4, 7));
+        assert(req.count == 3 && req.ack[1] && md_nl_u16(wire + req.offset[1] + 4) == 0xA0E &&
+               md_nl_u16(wire + req.offset[1] + 6) == 0x005);
+        assert(md_nft_nl_batch_delete_encode(wire, MD_NL_BUFFER_SIZE, &req, 123, 10, 1, "dns", "jp4", key, 0, 4, 7));
+        free(wire);
+    }
     /* Dedicated listener entry=3 routes directly to us and applies group nft. */
     s->qus = test_question("shared.test", 1, 0x0100); qv.valid = false;
     assert(md_engine_dispatch_q(e, 3, &s->qus, &qv, &s->r) == 1u + 3u && qv.cache_group == 3);
@@ -577,12 +592,48 @@ static void test_multi_group_routing(void) {
     md_engine_free(e); assert(!unlink(jp_rules));
     free(s);
 }
+static void test_dyn_group_max_ttl_and_no_negative(void) {
+    test_reset();
+    char dyn_rules[600], extra[1400], err[MD_ERROR_SIZE] = {0};
+    snprintf(dyn_rules, sizeof(dyn_rules), "%s/dyn.txt", test_directory);
+    test_write(dyn_rules, "domain:dyn.test\n");
+    snprintf(extra, sizeof(extra),
+        "cache_size=64\ncache_stale_ttl=60\n"
+        "group.dyn.domain_file=%s\ngroup.dyn.upstream=127.0.0.1:5303\n"
+        "group.dyn.stale_ttl=0\ngroup.dyn.max_ttl=60\ngroup.dyn.cache_negative=0\ngroup.dyn.filter_aaaa=1\n",
+        dyn_rules);
+    md_engine *e = test_engine(extra, false);
+    /* TTL 300 capped to 60 on initial and cached reply. */
+    test_ttl = 300;
+    md_packet q = test_question("long.dyn.test", 1, 0x0100), r = test_resolve(e, &q);
+    assert(test_answer_ttl(&r) == 60 && test_calls[2] == 1);
+    atomic_store(&test_clock, 110);
+    r = test_resolve(e, &q);
+    assert(test_answer_ttl(&r) == 50 && test_calls[2] == 1);
+    /* Short TTL 15 is preserved without extension. */
+    test_ttl = 15;
+    q = test_question("short.dyn.test", 1, 0x0100); r = test_resolve(e, &q);
+    assert(test_answer_ttl(&r) == 15);
+    /* NXDOMAIN and SERVFAIL are not cached in dyn group. */
+    test_rcode = 3; q = test_question("nx.dyn.test", 1, 0x0100);
+    unsigned b = test_calls[2]; (void)test_resolve(e, &q); (void)test_resolve(e, &q);
+    assert(test_calls[2] == b + 2);
+    test_rcode = 2; q = test_question("sf.dyn.test", 1, 0x0100);
+    b = test_calls[2]; (void)test_resolve(e, &q); (void)test_resolve(e, &q);
+    assert(test_calls[2] == b + 2);
+    /* SVCB/HTTPS filtered on dyn group. */
+    md_packet q6 = test_question("hint.dyn.test", 65, 0x0100);
+    md_dns_query qv = {0};
+    assert(md_engine_dispatch_q(e, 0, &q6, &qv, &r) == MD_LANE_REPLY && qv.aaaa_filtered && !md_read16(r.data + 6));
+    (void)err;
+    md_engine_free(e); assert(!unlink(dyn_rules));
+}
 int main(void) {
     strcpy(test_directory, "/tmp/mosdns-fixed-engine-XXXXXX"); assert(mkdtemp(test_directory));
     snprintf(test_rules, sizeof(test_rules), "%s/cn.txt", test_directory);
     snprintf(test_config, sizeof(test_config), "%s/config.conf", test_directory);
     test_write(test_rules, "domain:cn\nfull:exact.test\nkeyword:needle\nregexp:^asset-[0-9]+\\.test$\n");
-    test_tunnel_override(); test_multi_group_routing(); test_split_and_cnames(); test_cache_keeps_nft(); test_negative_and_isolation();
+    test_tunnel_override(); test_multi_group_routing(); test_dyn_group_max_ttl_and_no_negative(); test_split_and_cnames(); test_cache_keeps_nft(); test_negative_and_isolation();
     test_disabled_cache_and_group_options(); test_failures_and_entry(); test_deadlines_and_null_errors(); test_lazy_refresh();
     test_stale_refresh_failure(); test_stale_override(); test_prefetch(); test_counters_and_bypass(); test_warm_file(); test_warm_lifecycle();
     assert(!unlink(test_config)); assert(!unlink(test_rules)); assert(!rmdir(test_directory));

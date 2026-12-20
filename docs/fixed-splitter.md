@@ -358,7 +358,7 @@ This feature does not depend on dnsmasq-full.
 
 - `<name>` 为 `1..16` 位 `[a-z0-9][a-z0-9_-]*`（`cn` 与 `foreign` 为保留名，沿用顶层键）。
 - 可重复字段（每项上限 64）：`domain_file`、`upstream`、`listen_udp`、`listen_tcp`。
-- 单值字段：`mark`（支持十六进制）、`interface`、`concurrent`（`1..3`）、`filter_aaaa`（`0` 或 `1`）、`stale_ttl`（`0..86400`，默认继承 `cache_stale_ttl`，不能与 `cache_lazy_ttl` 共用）、`workers`（`1..16`，默认取 `min(--cpu, 2)`）、`nftset_ipv4`、`nftset_ipv6`。
+- 单值字段：`mark`（支持十六进制）、`interface`、`concurrent`（`1..3`）、`filter_aaaa`（`0` 或 `1`）、`stale_ttl`（`0..86400`，默认继承 `cache_stale_ttl`，不能与 `cache_lazy_ttl` 共用）、`max_ttl`（`0..86400`，默认 `0` 表示不额外封顶，非零时同时限制首答与缓存 TTL 且不延长短 TTL）、`cache_negative`（`0` 或 `1`，默认 `1`；设为 `0` 时不缓存 `NXDOMAIN`、`SERVFAIL` 及空答 `NOERROR`）、`workers`（`1..16`，默认取 `min(--cpu, 2)`）、`nftset_ipv4`、`nftset_ipv6`。
 - 每个自定义组至少配置一个 `upstream`，以及至少一个 `domain_file` 或专属 `listen_udp`/`listen_tcp`。
 - 全局控制接口：`control_socket=/absolute/path.sock`（绝对路径，2–100 字节，创建权限 `0600`；若路径已存在且非 Unix socket 则拒绝启动且不删除原文件）。
 
@@ -370,16 +370,16 @@ This feature does not depend on dnsmasq-full.
 4. **`cn_domain_file`**（组 0）；
 5. **默认 `foreign` 组**（组 1）。
 
-- **`filter_aaaa=1`**：命中该组且查询为 `IN AAAA` 时，在事件循环直接合成保留原问题段的空 `NOERROR` 响应，不查上游、不写缓存、不写 `nftset`。
-- **缓存隔离与保底**：查询键首字节 `key[0]` 高 5 位编码 `group_id`（零长度膨胀），哈希表、刷新去重、ghost 环按组严格隔离；`cache_foreign_reserve_percent` 联合保护所有非 CN 组（组 `1..7`）的总份额。
+- **`filter_aaaa=1`**：命中该组且查询为 `IN AAAA (28)`、`IN SVCB (64)` 或 `IN HTTPS (65)` 时，在事件循环直接合成保留原问题段的空 `NOERROR` 响应，不查上游、不写缓存、不写 `nftset`（避免通过 `ipv6hint` 透出 IPv6 地址）。
+- **缓存隔离与保底**：查询键首字节 `key[0]` 高 5 位编码 `group_id`（零长度膨胀），哈希表、刷新去重、在途请求合并、ghost 环按组和代次严格隔离；`cache_foreign_reserve_percent` 联合保护所有非 CN 组（组 `1..7`）的总份额。
 - **故障隔离**：每个启用分组拥有独立的 worker lane 与 `MAX_JOBS=64` 队列配额，单条专线超时不会阻塞 CN 或其他分组。
-- **按组 `epoch` 失效**：
+- **按组 `epoch` 失效与切流屏障**：
   ```sh
   mosdns-c flush -s /var/run/diversion-dns.sock jp          # 仅失效 jp 组
   mosdns-c flush -c /etc/diversion-dns/config.conf all-foreign  # 失效除 cn 外全部组
   mosdns-c flush -s /var/run/diversion-dns.sock all         # 失效全部组
   ```
-  递增目标组 `epoch` 并释放旧条目，且拒绝跨 `flush` 的在途旧上游响应写回缓存。
+  递增目标组 `epoch`、通过每组读写锁屏障等待提交相位结束并释放旧条目；在途合并核对 `cache_group` 与 `cache_epoch`，拒绝跨 `flush` 的旧响应交付、写回或撤销新缓存及重写 `nftset`。对已由本进程记录所有权的 `nftset` 地址，按组精确删除仅归属被失效组的条目，保留其他组共享条目与外部写入条目（绝不清表）。
 - **统计兼容性**：`stats_file` 保持 `diversion-dns-stats-v1`、12 项 `breakdown` 与 `cache_engine`（非 CN 组汇总进 `foreign`），并附加输出 `groups` 数组与 `cache_groups` 对象。
 
 ### 可选编译裁剪宏

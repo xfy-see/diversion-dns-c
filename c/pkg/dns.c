@@ -433,22 +433,29 @@ unsigned md_dns_view_rcode(const md_packet *p, const md_dns_view *v) {
 /* 改写后重新解析一次（只在 TTL 超出策略时发生）。压缩指针已不能指进 TTL
  * 字节（见 name_marks），这次重解析只是防御性的；失败时 view 标记无效，
  * 后续 nft/缓存不会使用它。 */
-int md_dns_normalize_ttl_view(md_packet *p, md_dns_view *v, char *err) {
+static inline uint32_t clamp_ttl(uint32_t ttl, uint32_t max_ttl) {
+    uint32_t t = md_dns_ttl(ttl);
+    return max_ttl && t > max_ttl ? max_ttl : t;
+}
+int md_dns_normalize_ttl_view_cap(md_packet *p, md_dns_view *v, uint32_t max_ttl, char *err) {
     if (view_ok(p, v, err)) return -1;
     bool changed = false;
     for (unsigned i = 0; i < v->count && !changed; i++) {
         if (v->rr[i].type == 41) continue;
         uint32_t ttl = md_read32(p->data + v->rr[i].ttl_offset);
-        changed = ttl != md_dns_ttl(ttl);
+        changed = ttl != clamp_ttl(ttl, max_ttl);
     }
     if (!changed) return 0;
     if (v->signed_) return fail(err, "signed DNS response exceeds TTL policy");
     for (unsigned i = 0; i < v->count; i++) {
         if (v->rr[i].type == 41) continue;
         uint8_t *t = p->data + v->rr[i].ttl_offset;
-        md_write32(t, md_dns_ttl(md_read32(t)));
+        md_write32(t, clamp_ttl(md_read32(t), max_ttl));
     }
     return md_dns_view_parse(p, v, err);
+}
+int md_dns_normalize_ttl_view(md_packet *p, md_dns_view *v, char *err) {
+    return md_dns_normalize_ttl_view_cap(p, v, 0, err);
 }
 /* 每线程一块堆上 scratch view（约 83 KiB），线程退出时释放；不放在可能只有
  * 128 KiB 的栈上（musl / RLIMIT_STACK）。失败返回 NULL，调用方退回旧路径。 */

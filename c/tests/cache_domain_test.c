@@ -674,6 +674,41 @@ static void multi_group_cache_tests(void) {
     md_cache_stats st; md_cache_get_stats(c, &st);
     assert(st.epoch[0] == 1 && st.epoch[1] == 1 && st.epoch[2] == 2);
     assert(st.entries[1] == 1 && st.entries[2] == 1);
+    /* Stale uncacheable (TTL=0) replacement with old epoch must NOT revoke new-epoch entry. */
+    positive(&pkts->q, &pkts->r2, 0);
+    assert(!put_g_ep(c, &pkts->q, &pkts->r2, 121, 2, -1, false, ep2));
+    assert(get_g(c, &pkts->q, &pkts->hit, 121, 2, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 30);
+    /* no_negative_cache[3] refuses NXDOMAIN, SERVFAIL, and NODATA while caching positive answers. */
+    md_cache_options dno = {0};
+    dno.no_negative_cache[3] = true;
+    md_cache *dc = md_cache_new_ex(8, &dno); assert(dc);
+    md_packet *neg = &pkts->cq;
+    query(&pkts->q, "neg.dyn.test", 0x0100, 1);
+    assert(!md_dns_error(&pkts->q, neg, 3));
+    assert(!put_g(dc, &pkts->q, neg, 100, 3, -1, false));
+    assert(!get_g(dc, &pkts->q, &pkts->hit, 101, 3, 0, NULL));
+    assert(!md_dns_error(&pkts->q, neg, 2));
+    assert(!put_g(dc, &pkts->q, neg, 100, 3, -1, false));
+    assert(!get_g(dc, &pkts->q, &pkts->hit, 101, 3, 0, NULL));
+    assert(!md_dns_error(&pkts->q, neg, 0));
+    assert(!put_g(dc, &pkts->q, neg, 100, 3, -1, false));
+    assert(!get_g(dc, &pkts->q, &pkts->hit, 101, 3, 0, NULL));
+    positive(&pkts->q, &pkts->r1, 60);
+    assert(put_g(dc, &pkts->q, &pkts->r1, 100, 3, -1, false));
+    assert(get_g(dc, &pkts->q, &pkts->hit, 101, 3, 0, NULL) == 1);
+    /* Epoch-isolated refresh_begin/end: old-epoch refresh marker does not block new-epoch refresh. */
+    md_dns_query qv_old = {0}, qv_new = {0};
+    assert(!md_dns_query_parse(&pkts->q, &qv_old, NULL));
+    qv_old.cache_group = 3; qv_old.cache_epoch = md_cache_epoch(dc, 3);
+    assert(md_cache_refresh_begin_q(dc, &pkts->q, &qv_old));
+    uint32_t nep3 = md_cache_bump_epoch(dc, 3);
+    assert(!md_dns_query_parse(&pkts->q, &qv_new, NULL));
+    qv_new.cache_group = 3; qv_new.cache_epoch = nep3;
+    assert(md_cache_refresh_begin_q(dc, &pkts->q, &qv_new));
+    md_cache_refresh_end_q(dc, &pkts->q, &qv_old);
+    assert(!md_cache_refresh_begin_q(dc, &pkts->q, &qv_new)); /* new marker still held */
+    md_cache_refresh_end_q(dc, &pkts->q, &qv_new);
+    md_cache_free(dc);
     md_cache_free(c);
     free(pkts);
 }
