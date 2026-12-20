@@ -565,7 +565,7 @@ static void test_multi_group_routing(void) {
     /* Verify md_nft_nl_batch_delete_encode emits DELSETELEM (0xA0E) without NLM_F_CREATE (0x400). */
     {
         uint8_t *wire = calloc(1, MD_NL_BUFFER_SIZE); assert(wire);
-        uint8_t key[1][16] = {{ 192, 0, 2, 93 }};
+        const uint8_t key[1][16] = {{ 192, 0, 2, 93 }};
         md_nl_requests req;
         assert(!md_nft_nl_batch_delete_encode(wire, MD_NL_BUFFER_SIZE, &req, 123, 10, 1, "dns", "jp4", key, 1, 4, 7));
         assert(req.count == 3 && req.ack[1] && md_nl_u16(wire + req.offset[1] + 4) == 0xA0E &&
@@ -593,40 +593,41 @@ static void test_multi_group_routing(void) {
     free(s);
 }
 static void test_dyn_group_max_ttl_and_no_negative(void) {
+    struct { md_packet q, r, q6; char dyn_rules[600], extra[1400], err[MD_ERROR_SIZE]; } *s = calloc(1, sizeof(*s));
+    assert(s);
     test_reset();
-    char dyn_rules[600], extra[1400], err[MD_ERROR_SIZE] = {0};
-    snprintf(dyn_rules, sizeof(dyn_rules), "%s/dyn.txt", test_directory);
-    test_write(dyn_rules, "domain:dyn.test\n");
-    snprintf(extra, sizeof(extra),
+    snprintf(s->dyn_rules, sizeof(s->dyn_rules), "%s/dyn.txt", test_directory);
+    test_write(s->dyn_rules, "domain:dyn.test\n");
+    snprintf(s->extra, sizeof(s->extra),
         "cache_size=64\ncache_stale_ttl=60\n"
         "group.dyn.domain_file=%s\ngroup.dyn.upstream=127.0.0.1:5303\n"
         "group.dyn.stale_ttl=0\ngroup.dyn.max_ttl=60\ngroup.dyn.cache_negative=0\ngroup.dyn.filter_aaaa=1\n",
-        dyn_rules);
-    md_engine *e = test_engine(extra, false);
+        s->dyn_rules);
+    md_engine *e = test_engine(s->extra, false);
     /* TTL 300 capped to 60 on initial and cached reply. */
     test_ttl = 300;
-    md_packet q = test_question("long.dyn.test", 1, 0x0100), r = test_resolve(e, &q);
-    assert(test_answer_ttl(&r) == 60 && test_calls[2] == 1);
+    s->q = test_question("long.dyn.test", 1, 0x0100); s->r = test_resolve(e, &s->q);
+    assert(test_answer_ttl(&s->r) == 60 && test_calls[2] == 1);
     atomic_store(&test_clock, 110);
-    r = test_resolve(e, &q);
-    assert(test_answer_ttl(&r) == 50 && test_calls[2] == 1);
+    s->r = test_resolve(e, &s->q);
+    assert(test_answer_ttl(&s->r) == 50 && test_calls[2] == 1);
     /* Short TTL 15 is preserved without extension. */
     test_ttl = 15;
-    q = test_question("short.dyn.test", 1, 0x0100); r = test_resolve(e, &q);
-    assert(test_answer_ttl(&r) == 15);
+    s->q = test_question("short.dyn.test", 1, 0x0100); s->r = test_resolve(e, &s->q);
+    assert(test_answer_ttl(&s->r) == 15);
     /* NXDOMAIN and SERVFAIL are not cached in dyn group. */
-    test_rcode = 3; q = test_question("nx.dyn.test", 1, 0x0100);
-    unsigned b = test_calls[2]; (void)test_resolve(e, &q); (void)test_resolve(e, &q);
+    test_rcode = 3; s->q = test_question("nx.dyn.test", 1, 0x0100);
+    unsigned b = test_calls[2]; (void)test_resolve(e, &s->q); (void)test_resolve(e, &s->q);
     assert(test_calls[2] == b + 2);
-    test_rcode = 2; q = test_question("sf.dyn.test", 1, 0x0100);
-    b = test_calls[2]; (void)test_resolve(e, &q); (void)test_resolve(e, &q);
+    test_rcode = 2; s->q = test_question("sf.dyn.test", 1, 0x0100);
+    b = test_calls[2]; (void)test_resolve(e, &s->q); (void)test_resolve(e, &s->q);
     assert(test_calls[2] == b + 2);
     /* SVCB/HTTPS filtered on dyn group. */
-    md_packet q6 = test_question("hint.dyn.test", 65, 0x0100);
+    s->q6 = test_question("hint.dyn.test", 65, 0x0100);
     md_dns_query qv = {0};
-    assert(md_engine_dispatch_q(e, 0, &q6, &qv, &r) == MD_LANE_REPLY && qv.aaaa_filtered && !md_read16(r.data + 6));
-    (void)err;
-    md_engine_free(e); assert(!unlink(dyn_rules));
+    assert(md_engine_dispatch_q(e, 0, &s->q6, &qv, &s->r) == MD_LANE_REPLY && qv.aaaa_filtered && !md_read16(s->r.data + 6));
+    md_engine_free(e); assert(!unlink(s->dyn_rules));
+    free(s);
 }
 int main(void) {
     strcpy(test_directory, "/tmp/mosdns-fixed-engine-XXXXXX"); assert(mkdtemp(test_directory));
