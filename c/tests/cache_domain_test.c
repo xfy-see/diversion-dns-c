@@ -438,7 +438,7 @@ static void prefetch_and_warm_tests(void) {
     assert(get_g(c, &q, &hit, 1000, 1, MD_CACHE_CLAIM, &due) == 1 && !due);
     md_cache_free(c);
     /* prefetch disabled by default */
-    c = md_cache_new(4, 0); query(&q, "off.test", 0x0100, 1); positive(&q, &r, 100); md_cache_put(c, &q, &r, 1000);
+    c = md_cache_new(4, 0); query(&q, "off.test", 0x0100, 1); positive(&q, &r, 100); assert(put_g(c, &q, &r, 1000, 1, -1, false));
     for (unsigned i = 0; i < 3; ++i) assert(get_g(c, &q, &hit, 1099, 1, MD_CACHE_CLAIM, &due) == 1 && !due);
     md_cache_free(c);
 

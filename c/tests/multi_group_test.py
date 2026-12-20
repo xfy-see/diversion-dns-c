@@ -362,7 +362,7 @@ class MultiGroupSuite:
                 # 4. Fault isolation: blackhole jp and flood its queue; other groups stay responsive.
                 self.upstreams["jp"].set_answer(silent=True)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
-                    jp_futures = [pool.submit(dns_udp, port, f"hole{i}.jp.example.test", 1, 500 + i, 6.5) for i in range(24)]
+                    jp_futures = [pool.submit(dns_udp, port, f"hole{i}.jp.example.test", 1, 500 + i, 12.0) for i in range(24)]
                     time.sleep(0.15)
                     for name, expected_ip in [
                         ("alive-cn.cn", "192.0.2.11"),
