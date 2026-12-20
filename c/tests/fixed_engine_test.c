@@ -35,13 +35,13 @@ static char test_directory[256], test_rules[512], test_config[512];
 static atomic_uint_fast64_t test_clock;
 static pthread_mutex_t test_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t test_ready = PTHREAD_COND_INITIALIZER;
-static unsigned test_calls[2], test_nft_calls, test_nft_v4, test_nft_v6;
-static unsigned test_last_concurrent[2];
-static size_t test_last_count[2];
-static uint32_t test_last_mark[2], test_ttl;
+static unsigned test_calls[MD_MAX_GROUPS], test_nft_calls, test_nft_v4, test_nft_v6;
+static unsigned test_last_concurrent[MD_MAX_GROUPS];
+static size_t test_last_count[MD_MAX_GROUPS];
+static uint32_t test_last_mark[MD_MAX_GROUPS], test_ttl;
 static unsigned test_rcode; static uint8_t test_addr = 9;
 static unsigned test_forward_advance, test_nft_advance;
-static char test_last_device[2][64];
+static char test_last_device[MD_MAX_GROUPS][64];
 static bool test_forward_fails, test_nft_fails, test_refresh_block, test_refresh_entered;
 static md_packet test_last_nft;
 static md_nft *test_last_nft_target;
@@ -100,7 +100,8 @@ static void test_add_record(md_packet *r, uint16_t type, const uint8_t *data, si
 static int test_forward(const md_upstream *us, size_t count, unsigned concurrent, const md_packet *q, md_packet *r, char *err) {
     assert(us && count); assert(us[0].address.ss_family == AF_INET);
     unsigned port = ntohs(((const struct sockaddr_in *)&us[0].address)->sin_port);
-    unsigned group = port == 5301 ? 0 : 1; assert(port == 5301 || port == 5302);
+    assert(port >= 5301 && port < 5301 + MD_MAX_GROUPS);
+    unsigned group = port - 5301;
     pthread_mutex_lock(&test_lock);
     ++test_calls[group]; test_last_count[group] = count; test_last_concurrent[group] = concurrent;
     for (size_t i = 0; i < count; ++i) {
@@ -511,7 +512,7 @@ static void test_tunnel_override(void) {
     unsigned before = test_nft_calls;
     (void)test_resolve(e, &ordinary); assert(test_nft_calls == before);
     md_packet cn = test_question("download.cn", 1, 0x0100);
-    (void)test_resolve(e, &cn); assert(test_last_nft_target == e->nft && test_calls[0] == 1);
+    (void)test_resolve(e, &cn); assert(test_last_nft_target == e->groups[0].nft && test_calls[0] == 1);
     md_engine_free(e);
     /* Removing the opt-in config restores the CN path without changing data. */
     test_reset(); e = test_engine("", true);
@@ -519,12 +520,67 @@ static void test_tunnel_override(void) {
     (void)test_resolve(e, &cn); assert(test_calls[0] == 1 && test_calls[1] == 0);
     md_engine_free(e); assert(!unlink(rules));
 }
+static void test_multi_group_routing(void) {
+    test_reset(); char jp_rules[600], extra[2048], err[MD_ERROR_SIZE], out[128];
+    snprintf(jp_rules, sizeof(jp_rules), "%s/jp.txt", test_directory);
+    test_write(jp_rules, "domain:jp.cn\ndomain:shared.test\n");
+    snprintf(extra, sizeof(extra),
+        "group.jp.domain_file=%s\n"
+        "group.jp.upstream=127.0.0.1:5303\n"
+        "group.jp.filter_aaaa=1\n"
+        "group.jp.workers=2\n"
+        "group.us.listen_udp=127.0.0.1:5310\n"
+        "group.us.upstream=127.0.0.1:5304\n"
+        "group.us.nftset_ipv4=inet,dns,us4,ipv4_addr,32\n",
+        jp_rules);
+    char text[8192];
+    int n = snprintf(text, sizeof(text),
+        "listen_udp=127.0.0.1:5300\nlisten_tcp=127.0.0.1:5300\n"
+        "cn_domain_file=%s\ncn_upstream=127.0.0.1:5301\nforeign_upstream=127.0.0.1:5302\n"
+        "nftset_ipv4=inet,dns,cn4,ipv4_addr,32\n%s",
+        test_rules, extra);
+    assert(n > 0 && (size_t)n < sizeof(text)); test_write(test_config, text);
+    md_engine *e = md_engine_load(test_config, false, err); assert(e);
+    assert(!md_engine_start(e, err));
+    assert(md_engine_group_count(e) == 4);
+    assert(!strcmp(md_engine_group_name(e, 2), "jp") && !strcmp(md_engine_group_name(e, 3), "us"));
+    assert(md_engine_group_workers(e, 2) == 2 && md_engine_group_workers(e, 3) == 0);
+    /* Priority: custom group (jp) overrides CN rule (domain:cn). */
+    md_packet q = test_question("api.jp.cn", 1, 0x0100), r;
+    md_dns_query qv = {0};
+    assert(md_engine_dispatch_q(e, 0, &q, &qv, &r) == 1u + 2u && qv.cache_group == 2);
+    assert(!md_engine_query_q(e, 0, &q, &qv, &r, err) && test_calls[2] == 1 && !test_calls[0]);
+    /* Fresh hit in jp replies directly in event loop (no nft). */
+    qv.valid = false;
+    assert(md_engine_dispatch_q(e, 0, &q, &qv, &r) == MD_LANE_REPLY && r.len);
+    /* filter_aaaa=1 on jp returns synthetic empty NOERROR without upstream. */
+    md_packet q6 = test_question("api.jp.cn", 28, 0x0100); qv.valid = false;
+    assert(md_engine_dispatch_q(e, 0, &q6, &qv, &r) == MD_LANE_REPLY && qv.aaaa_filtered);
+    assert((md_read16(r.data + 2) & 15) == 0 && md_read16(r.data + 6) == 0 && test_calls[2] == 1);
+    /* Dedicated listener entry=3 routes directly to us and applies group nft. */
+    md_packet qus = test_question("shared.test", 1, 0x0100); qv.valid = false;
+    assert(md_engine_dispatch_q(e, 3, &qus, &qv, &r) == 1u + 3u && qv.cache_group == 3);
+    assert(!md_engine_query_q(e, 3, &qus, &qv, &r, err) && test_calls[3] == 1 && test_last_nft_target == e->groups[3].nft);
+    /* Flush jp only: foreign and us stay cached, jp misses. */
+    md_packet qf = test_question("stay.foreign.test", 1, 0x0100);
+    (void)test_resolve(e, &qf); assert(test_calls[1] == 1);
+    assert(!md_engine_flush_cache(e, "jp", out, sizeof(out)) && strstr(out, "epoch=2"));
+    assert(md_engine_flush_cache(e, "missing", out, sizeof(out)) != 0);
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &q, &qv, &r) == 1u + 2u);
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &qf, &qv, &r) == MD_LANE_REPLY);
+    /* all-foreign flushes foreign/jp/us, keeping CN cached. */
+    md_packet qcn = test_question("keep.cn", 1, 0x0100); (void)test_resolve(e, &qcn);
+    assert(!md_engine_flush_cache(e, "all-foreign", out, sizeof(out)) && strstr(out, "flushed=3"));
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &qcn, &qv, &r) == MD_LANE_CACHED);
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &qf, &qv, &r) == MD_LANE_FOREIGN);
+    md_engine_free(e); assert(!unlink(jp_rules));
+}
 int main(void) {
     strcpy(test_directory, "/tmp/mosdns-fixed-engine-XXXXXX"); assert(mkdtemp(test_directory));
     snprintf(test_rules, sizeof(test_rules), "%s/cn.txt", test_directory);
     snprintf(test_config, sizeof(test_config), "%s/config.conf", test_directory);
     test_write(test_rules, "domain:cn\nfull:exact.test\nkeyword:needle\nregexp:^asset-[0-9]+\\.test$\n");
-    test_tunnel_override(); test_split_and_cnames(); test_cache_keeps_nft(); test_negative_and_isolation();
+    test_tunnel_override(); test_multi_group_routing(); test_split_and_cnames(); test_cache_keeps_nft(); test_negative_and_isolation();
     test_disabled_cache_and_group_options(); test_failures_and_entry(); test_deadlines_and_null_errors(); test_lazy_refresh();
     test_stale_refresh_failure(); test_stale_override(); test_prefetch(); test_counters_and_bypass(); test_warm_file(); test_warm_lifecycle();
     assert(!unlink(test_config)); assert(!unlink(test_rules)); assert(!rmdir(test_directory));

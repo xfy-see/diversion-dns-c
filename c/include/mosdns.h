@@ -12,6 +12,7 @@
 /* len 是 data 中有效的 DNS 字节数，不包含 TCP 的两字节长度前缀。 */
 #define MD_MAX_PACKET 65535
 #define MD_ERROR_SIZE 512
+#define MD_MAX_GROUPS 8u
 typedef struct { uint8_t data[MD_MAX_PACKET]; size_t len; } md_packet;
 /* name 为解析后的小写 ASCII 域名；end 指向问题区末尾，含 QTYPE/QCLASS。
  * udp_size 默认 512，由 OPT 更新；do_bit 表示 EDNS 的 DNSSEC OK 位。 */
@@ -53,11 +54,13 @@ void md_dns_limit_udp(const md_packet *q, md_packet *r);
  * （至多一个无选项、版本 0、extended RCODE 0 的 OPT，且没有其他记录）。
  * 服务端收包时解析一次，之后 engine/cache/forward/limit_udp/error 全部复用。
  * 请求报文在处理期间只读；len 不符或未解析时，*_q 接口退回兼容的自行解析。
- * route 是 engine 的分流备忘（-1 未知，0 境外，1 CN，2 显式隧道域名），解析时置 -1。
+ * route 是 engine 的分流备忘（-1 未知，0 境外，1 CN，2 显式隧道域名，3..8 自定义组 2..7），解析时置 -1。
  * cache_memo 是 engine 的缓存统计备忘（-1 尚未计数；0 已在 dispatch 计数；
- * 1 已计数且已认领一次 prefetch），保证每个请求只计数一次。解析时置 -1。 */
+ * 1 已计数且已认领一次 prefetch），保证每个请求只计数一次。解析时置 -1。
+ * cache_group 是缓存命名空间（0..MD_MAX_GROUPS-1），cache_epoch 防止跨 flush 写回旧答案。 */
 typedef struct {
     md_question q; size_t len; bool valid, cache_edns_ok; signed char route, cache_memo;
+    unsigned char cache_group; bool aaaa_filtered; uint32_t cache_epoch;
     /* Foreground telemetry metadata, no clocks or atomics when disabled. */
     unsigned stats_rcode, stats_error; unsigned char stats_cache; bool stats_coalesced;
 } md_dns_query;
@@ -151,7 +154,7 @@ void md_cache_free(md_cache *c);
  * refresh once its remaining TTL <= percent of the original TTL (jittered). */
 enum { MD_CACHE_CN = 0, MD_CACHE_FOREIGN = 1 };
 typedef struct {
-    uint32_t lazy_ttl, stale_ttl[2], stale_answer_ttl;
+    uint32_t lazy_ttl, stale_ttl[MD_MAX_GROUPS], stale_answer_ttl;
     uint64_t max_bytes;
     unsigned foreign_reserve_percent, prefetch_percent;
 } md_cache_options;
@@ -164,7 +167,12 @@ enum {
     MD_CS_REFRESH_OK, MD_CS_REFRESH_FAIL, MD_CS_REFRESH_KEPT, MD_CS_PREFETCH,
     MD_CS_EVICTIONS, MD_CS_WARM, MD_CS_KEEP_QUERY, MD_CS_KEEP_OK, MD_CS_KEEP_FAIL, MD_CS_KEEP_DEFER, MD_CS_COUNT
 };
-typedef struct { uint64_t v[2][MD_CS_COUNT]; size_t entries[2]; uint64_t bytes[2]; } md_cache_stats;
+typedef struct {
+    uint64_t v[MD_MAX_GROUPS][MD_CS_COUNT];
+    size_t entries[MD_MAX_GROUPS];
+    uint64_t bytes[MD_MAX_GROUPS];
+    uint32_t epoch[MD_MAX_GROUPS];
+} md_cache_stats;
 extern const char *const md_cache_stat_names[MD_CS_COUNT];
 typedef struct { bool prefetch_due; } md_cache_hit;
 /* Read-only metadata for scheduled maintenance: no hit counters, hotness,
@@ -180,10 +188,13 @@ int md_cache_get_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, md_
  * from a background refresh/prefetch: a SERVFAIL then never replaces a live
  * positive entry before its hard deadline. A valid matching NOERROR/NXDOMAIN
  * revokes the old entry even if the new answer cannot be stored (TTL 0, empty
- * NODATA, byte budget or allocation failure). Returns false when not stored. */
-typedef struct { unsigned group; int64_t stale_ttl; bool refresh; } md_cache_put_opts;
+ * NODATA, byte budget or allocation failure). Returns false when not stored.
+ * expected_epoch != 0 rejects stale in-flight writes after a group flush. */
+typedef struct { unsigned group; int64_t stale_ttl; bool refresh; uint32_t expected_epoch; } md_cache_put_opts;
 bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, const md_packet *r,
                      const md_dns_view *rv, uint64_t now, const md_cache_put_opts *o);
+uint32_t md_cache_epoch(md_cache *c, unsigned group);
+uint32_t md_cache_bump_epoch(md_cache *c, unsigned group);
 void md_cache_count(md_cache *c, unsigned group, unsigned counter);
 void md_cache_get_stats(md_cache *c, md_cache_stats *s);
 /* Hot names for restart warm-up: most recently used reused (>=1 hit) entries,
@@ -264,6 +275,13 @@ md_engine *md_engine_load(const char *path, bool check, char *err);
 int md_engine_start(md_engine *e, char *err);
 size_t md_engine_listener_count(const md_engine *e);
 const md_listener *md_engine_listener(const md_engine *e, size_t i);
+size_t md_engine_group_count(const md_engine *e);
+const char *md_engine_group_name(const md_engine *e, size_t group);
+unsigned md_engine_group_workers(const md_engine *e, size_t group);
+uint32_t md_engine_group_epoch(md_engine *e, size_t group);
+const char *md_engine_control_socket(const md_engine *e);
+int md_engine_flush_cache(md_engine *e, const char *target, char *out, size_t out_size);
+int md_control_read_socket_path(const char *config_path, char *out, size_t out_size, char *err);
 /* 服务端过载保护，配置加载时已校验范围。queue_timeout_ms=0 表示排队任务不过期；
  * TCP 读/写期限单位为秒，连接数上限对所有 TCP listener 合计。 */
 typedef struct {
@@ -272,12 +290,19 @@ typedef struct {
 } md_server_limits;
 const md_server_limits *md_engine_server_limits(const md_engine *e);
 int md_engine_query(md_engine *e, size_t entry, const md_packet *q, md_packet *r, char *err);
-/* Event-loop dispatch. Only a fresh foreign cache hit (no nft, no refresh) is
- * answered here: MD_LANE_REPLY with r holding the final response. Otherwise
- * r->len=0 and the result names the worker lane so a dead upstream group
- * cannot delay the other group or cached answers: CACHED (CN cache hits that
- * still need nft, stale hits, invalid input), CN or FOREIGN upstream misses. */
-enum { MD_LANE_CACHED, MD_LANE_CN, MD_LANE_FOREIGN, MD_LANE_COUNT, MD_LANE_REPLY = MD_LANE_COUNT };
+/* Event-loop dispatch. Only a fresh hit with no nft and no refresh (or a
+ * filter_aaaa synthetic empty NOERROR) is answered here: MD_LANE_REPLY with r
+ * holding the final response. Otherwise r->len=0 and the result names the
+ * worker lane so a dead upstream group cannot delay other groups or cached
+ * answers: 0=CACHED, 1=CN, 2=FOREIGN, 3..8=custom groups 2..7. */
+enum {
+    MD_LANE_CACHED = 0,
+    MD_LANE_CN = 1,
+    MD_LANE_FOREIGN = 2,
+    MD_LANE_MAX = 1 + MD_MAX_GROUPS,
+    MD_LANE_COUNT = MD_LANE_MAX,
+    MD_LANE_REPLY = MD_LANE_MAX
+};
 unsigned md_engine_dispatch(md_engine *e, size_t entry, const md_packet *q, md_packet *r);
 /* True only for MD_LANE_REPLY; CN cache hits still use workers for mandatory
  * nft finalization and lazy refresh. Leaves r->len=0 otherwise. */

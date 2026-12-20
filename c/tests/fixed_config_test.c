@@ -239,13 +239,66 @@ static void tunnel_contract(void) {
     snprintf(text, sizeof(text), "tunnel_domain_file=%s\ntunnel_nftset_ipv4=inet,dns,game4,ipv6_addr,128\n", rules_path); reject(text);
     reject("tunnel_domain_file=/definitely/missing\ntunnel_nftset_ipv4=inet,dns,game4,ipv4_addr,32\n");
 }
+static void multi_group_contract(void) {
+    char text[4096];
+    snprintf(text, sizeof(text),
+        "control_socket=%s/ctrl.sock\n"
+        "group.jp.domain_file=%s\n"
+        "group.jp.upstream=127.0.0.1:5303\n"
+        "group.jp.filter_aaaa=1\n"
+        "group.jp.stale_ttl=120\n"
+        "group.jp.workers=2\n"
+        "group.us.listen_udp=127.0.0.1:5310\n"
+        "group.us.upstream=127.0.0.1:5304\n"
+        "group.us.mark=0x200\n"
+        "group.us.interface=eth0\n"
+        "group.us.concurrent=2\n"
+        "group.us.nftset_ipv4=inet,dns,us4,ipv4_addr,32\n",
+        test_dir, rules_path);
+    accept_config(text);
+    /* Up to 6 custom groups allowed; 7th is rejected. */
+    size_t used = 0;
+    for (unsigned i = 0; i < 6; ++i)
+        used += (size_t)snprintf(text + used, sizeof(text) - used,
+            "group.g%u.domain_file=%s\ngroup.g%u.upstream=127.0.0.1:%u\n", i, rules_path, i, 5310 + i);
+    accept_config(text);
+    snprintf(text + used, sizeof(text) - used, "group.g6.domain_file=%s\ngroup.g6.upstream=127.0.0.1:5320\n", rules_path);
+    reject(text);
+    /* Invalid group names, reserved names, missing fields, bad bounds, bad control_socket. */
+    const char *bad[] = {
+        "group.cn.upstream=127.0.0.1:5303\n",
+        "group.foreign.upstream=127.0.0.1:5303\n",
+        "group.JP.upstream=127.0.0.1:5303\n",
+        "group.-bad.upstream=127.0.0.1:5303\n",
+        "group.a.b.upstream=127.0.0.1:5303\n",
+        "group.jp.unknown=1\n",
+        "group.jp.upstream=127.0.0.1:5303\n", /* missing domain_file and listen */
+        "group.jp.filter_aaaa=2\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.workers=0\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.workers=17\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.stale_ttl=86401\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.concurrent=4\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "cache_size=0\ngroup.jp.stale_ttl=10\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "cache_lazy_ttl=30\ngroup.jp.stale_ttl=10\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.listen_udp=127.0.0.1:5311\n",
+        "group.jp.listen_udp=127.0.0.1:5300\ngroup.jp.upstream=127.0.0.1:5303\n", /* duplicates top-level listener */
+        "control_socket=relative.sock\n",
+        "control_socket=/\n",
+        "control_socket=/tmp/a b.sock\n",
+        "control_socket=/tmp/a.sock\ncontrol_socket=/tmp/b.sock\n"
+    };
+    for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) reject(bad[i]);
+    snprintf(text, sizeof(text), "group.jp.domain_file=%s\n", rules_path);
+    reject(text); /* missing upstream */
+    snprintf(text, sizeof(text), "group.jp.domain_file=%s\ngroup.jp.upstream=127.0.0.1:5303\ngroup.jp.filter_aaaa=1\ngroup.jp.filter_aaaa=0\n", rules_path);
+    reject(text);
+}
 int main(void) {
     strcpy(test_dir, "/tmp/mosdns-fixed-config-XXXXXX"); assert(mkdtemp(test_dir));
     snprintf(config_path, sizeof(config_path), "%s/config.conf", test_dir);
     snprintf(rules_path, sizeof(rules_path), "%s/cn.txt", test_dir);
     const char *rules = "domain:cn\nfull:exact.test\n"; write_bytes(rules_path, rules, strlen(rules));
     snprintf(valid, sizeof(valid), "listen_udp=127.0.0.1:5300\ncn_domain_file=%s\ncn_upstream=127.0.0.1:5301\nforeign_upstream=127.0.0.1:5302\n", rules_path);
-    tunnel_contract(); basic_contract(); malformed_contract(); repeat_limits(); byte_limits(); literal_value_characters(); actual_rules_are_checked(); cache_policy_contract();
+    tunnel_contract(); multi_group_contract(); basic_contract(); malformed_contract(); repeat_limits(); byte_limits(); literal_value_characters(); actual_rules_are_checked(); cache_policy_contract();
     assert(!unlink(config_path)); assert(!unlink(rules_path)); assert(!rmdir(test_dir));
     puts("fixed config: strict keys, bounds, lists, diagnostics and rules preflight passed"); return 0;
 }

@@ -133,10 +133,19 @@ static void cache_tests(void) {
 }
 
 /* ---- policy: stale_ttl, refresh SERVFAIL, counters, bytes, reserve, prefetch, warm names ---- */
-static bool put_g(md_cache *c, const md_packet *q, const md_packet *r, uint64_t now, unsigned group, int64_t stale, bool refresh) {
+static md_dns_query qv_for(const md_packet *q, unsigned group) {
+    md_dns_query qv; char err[MD_ERROR_SIZE];
+    assert(!md_dns_query_parse(q, &qv, err));
+    qv.cache_group = (unsigned char)group;
+    return qv;
+}
+static bool put_g_ep(md_cache *c, const md_packet *q, const md_packet *r, uint64_t now, unsigned group, int64_t stale, bool refresh, uint32_t expected_epoch) {
     md_dns_view *v = malloc(sizeof(*v)); char err[MD_ERROR_SIZE]; assert(v && !md_dns_view_parse(r, v, err));
-    md_cache_put_opts o = {group, stale, refresh}; bool ok = md_cache_put_ex(c, q, NULL, r, v, now, &o);
+    md_cache_put_opts o = {group, stale, refresh, expected_epoch}; bool ok = md_cache_put_ex(c, q, NULL, r, v, now, &o);
     free(v); return ok;
+}
+static bool put_g(md_cache *c, const md_packet *q, const md_packet *r, uint64_t now, unsigned group, int64_t stale, bool refresh) {
+    return put_g_ep(c, q, r, now, group, stale, refresh, 0);
 }
 static int get_g(md_cache *c, const md_packet *q, md_packet *hit, uint64_t now, unsigned group, unsigned flags, bool *due) {
     md_dns_view *v = malloc(sizeof(*v)); md_cache_hit info; assert(v);
@@ -171,14 +180,15 @@ static void stale_and_refresh_tests(void) {
 
     /* (b) background refresh SERVFAIL keeps the old positive answer until the hard deadline */
     query(&q, "keep.test", 0x0100, 1); positive(&q, &r, 10); assert(put_g(c, &q, &r, 100, 1, -1, false));
+    md_dns_query qv1 = qv_for(&q, 1);
     md_packet fail; assert(!md_dns_error(&q, &fail, 2));
-    assert(md_cache_refresh_begin_at(c, &q, NULL, 105));
+    assert(md_cache_refresh_begin_at(c, &q, &qv1, 105));
     assert(!put_g(c, &q, &fail, 105, 1, -1, true));
-    md_cache_refresh_finish(c, &q, NULL, 105, false); assert(stat_of(c, 1, MD_CS_REFRESH_KEPT) == 1);
+    md_cache_refresh_finish(c, &q, &qv1, 105, false); assert(stat_of(c, 1, MD_CS_REFRESH_KEPT) == 1);
     assert(get_g(c, &q, &hit, 106, 1, 0, NULL) == 1 && !(md_read16(hit.data + 2) & 15) && md_read16(hit.data + 6) == 1);
-    assert(md_cache_refresh_begin_at(c, &q, NULL, 112));
+    assert(md_cache_refresh_begin_at(c, &q, &qv1, 112));
     assert(!put_g(c, &q, &fail, 112, 1, -1, true));
-    md_cache_refresh_finish(c, &q, NULL, 112, false); assert(stat_of(c, 1, MD_CS_REFRESH_KEPT) == 2);
+    md_cache_refresh_finish(c, &q, &qv1, 112, false); assert(stat_of(c, 1, MD_CS_REFRESH_KEPT) == 2);
     assert(get_g(c, &q, &hit, 112, 1, 0, NULL) == 2 && !(md_read16(hit.data + 2) & 15));
     /* legitimate NXDOMAIN replaces */
     md_packet nx; assert(!md_dns_error(&q, &nx, 3)); assert(put_g(c, &q, &nx, 113, 1, -1, true));
@@ -274,41 +284,42 @@ static void refresh_backoff_tests(void) {
     md_cache *c = md_cache_new_ex(4, &o); assert(c);
     query(&q, "backoff.test", 0x0100, 1); positive(&q, &r, 10); assert(put_g(c, &q, &r, 100, 1, -1, false));
     query(&other, "other.test", 0x0100, 1); positive(&other, &r, 10); assert(put_g(c, &other, &r, 100, 1, -1, false));
+    md_dns_query qvq = qv_for(&q, 1), qvo = qv_for(&other, 1);
     const unsigned delays[] = {5, 10, 20, 30, 30}; uint64_t now = 110;
     for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
-        assert(md_cache_refresh_begin_at(c, &q, NULL, now));
-        assert(!md_cache_refresh_begin_at(c, &q, NULL, now));
-        md_cache_refresh_finish(c, &q, NULL, now, false);
-        md_cache_refresh_finish(c, &q, NULL, now, false); /* duplicate completion is harmless */
+        assert(md_cache_refresh_begin_at(c, &q, &qvq, now));
+        assert(!md_cache_refresh_begin_at(c, &q, &qvq, now));
+        md_cache_refresh_finish(c, &q, &qvq, now, false);
+        md_cache_refresh_finish(c, &q, &qvq, now, false); /* duplicate completion is harmless */
         assert(stat_of(c, 1, MD_CS_REFRESH_KEPT) == i + 1);
-        assert(!md_cache_refresh_begin_at(c, &q, NULL, now + delays[i] - 1));
+        assert(!md_cache_refresh_begin_at(c, &q, &qvq, now + delays[i] - 1));
         assert(get_g(c, &q, &hit, now + delays[i] - 1, 1, 0, NULL) == 2);
-        assert(md_cache_refresh_begin_at(c, &other, NULL, now)); md_cache_refresh_end_q(c, &other, NULL);
+        assert(md_cache_refresh_begin_at(c, &other, &qvo, now)); md_cache_refresh_end_q(c, &other, &qvo);
         now += delays[i];
     }
     /* Successful refresh resets the exponent; cancelled work neither delays nor counts. */
-    assert(md_cache_refresh_begin_at(c, &q, NULL, now)); md_cache_refresh_finish(c, &q, NULL, now, true);
-    assert(md_cache_refresh_begin_at(c, &q, NULL, now)); md_cache_refresh_end_q(c, &q, NULL);
-    assert(md_cache_refresh_begin_at(c, &q, NULL, now)); md_cache_refresh_finish(c, &q, NULL, now, false);
-    assert(!md_cache_refresh_begin_at(c, &q, NULL, now + 4));
-    assert(md_cache_refresh_begin_at(c, &q, NULL, now + 5));
+    assert(md_cache_refresh_begin_at(c, &q, &qvq, now)); md_cache_refresh_finish(c, &q, &qvq, now, true);
+    assert(md_cache_refresh_begin_at(c, &q, &qvq, now)); md_cache_refresh_end_q(c, &q, &qvq);
+    assert(md_cache_refresh_begin_at(c, &q, &qvq, now)); md_cache_refresh_finish(c, &q, &qvq, now, false);
+    assert(!md_cache_refresh_begin_at(c, &q, &qvq, now + 4));
+    assert(md_cache_refresh_begin_at(c, &q, &qvq, now + 5));
     /* A failed older refresh cannot back off a new foreground answer. */
     positive(&q, &r, 20); r.data[r.len - 1] = 77; assert(put_g(c, &q, &r, now + 5, 1, -1, false));
     uint64_t kept = stat_of(c, 1, MD_CS_REFRESH_KEPT);
-    md_cache_refresh_finish(c, &q, NULL, now + 5, false);
+    md_cache_refresh_finish(c, &q, &qvq, now + 5, false);
     assert(stat_of(c, 1, MD_CS_REFRESH_KEPT) == kept);
-    assert(md_cache_refresh_begin_at(c, &q, NULL, now + 5)); md_cache_refresh_end_q(c, &q, NULL);
+    assert(md_cache_refresh_begin_at(c, &q, &qvq, now + 5)); md_cache_refresh_end_q(c, &q, &qvq);
     assert(get_g(c, &q, &hit, now + 5, 1, 0, NULL) == 1 && hit.data[hit.len - 1] == 77);
     md_cache_free(c);
 
     /* Neither failures nor retry deadlines extend the positive answer's hard deadline. */
     o.stale_ttl[1] = 60; c = md_cache_new_ex(4, &o); assert(c);
     positive(&q, &r, 10); assert(put_g(c, &q, &r, 100, 1, -1, false));
-    assert(md_cache_refresh_begin_at(c, &q, NULL, 169)); md_cache_refresh_finish(c, &q, NULL, 169, false);
-    assert(!md_cache_refresh_begin_at(c, &q, NULL, 169));
+    assert(md_cache_refresh_begin_at(c, &q, &qvq, 169)); md_cache_refresh_finish(c, &q, &qvq, 169, false);
+    assert(!md_cache_refresh_begin_at(c, &q, &qvq, 169));
     assert(get_g(c, &q, &hit, 169, 1, 0, NULL) == 2);
     assert(!get_g(c, &q, &hit, 170, 1, 0, NULL));
-    assert(md_cache_refresh_begin_at(c, &q, NULL, 170)); md_cache_refresh_finish(c, &q, NULL, 170, false);
+    assert(md_cache_refresh_begin_at(c, &q, &qvq, 170)); md_cache_refresh_finish(c, &q, &qvq, 170, false);
     assert(stat_of(c, 1, MD_CS_REFRESH_KEPT) == 1);
     md_cache_free(c);
 }
@@ -584,6 +595,8 @@ static void domain_tests(void) {
     md_domain_free(d);
     d = md_domain_new(); assert(!md_domain_add(d, "domain:example.com..", err));
     assert(md_domain_match(d, "example.com")); assert(md_domain_match(d, "example.com..")); assert(!md_domain_match(d, "example.com..."));
+    assert(!md_domain_add(d, "regexp:^example\\.com\\.$", err));
+    assert(md_domain_match(d, "example.com..")); /* suffix miss restores second trailing dot for regex */
     md_domain_free(d);
     d = md_domain_new(); assert(!md_domain_add(d, "domain:.", err)); assert(md_domain_match(d, "unmatched.test")); assert(md_domain_match(d, ".")); md_domain_free(d);
     d = md_domain_new(); assert(!md_domain_add(d, "keyword:", err)); assert(md_domain_match(d, "")); md_domain_free(d);
@@ -616,10 +629,56 @@ static void nft_tests(void) {
                         "inet,t,s,invalid,24", "inet,t,s,ipv4_addr", "inet,t,s,ipv4_addr,1,2"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) assert(!md_nft_new(bad[i], err));
 }
+static void multi_group_cache_tests(void) {
+    md_packet q, r1, r2, r3, hit;
+    md_cache_options o = {0};
+    o.foreign_reserve_percent = 50;
+    o.stale_ttl[2] = 20;
+    md_cache *c = md_cache_new_ex(4, &o); assert(c);
+    query(&q, "shared.example.test", 0x0100, 1);
+    positive(&q, &r1, 60); r1.data[r1.len - 1] = 10;
+    positive(&q, &r2, 60); r2.data[r2.len - 1] = 20;
+    positive(&q, &r3, 60); r3.data[r3.len - 1] = 30;
+    /* Same domain in groups 0, 1, 2 stay strictly isolated via key[0] namespace. */
+    assert(put_g(c, &q, &r1, 100, 0, -1, false));
+    assert(put_g(c, &q, &r2, 100, 1, -1, false));
+    assert(put_g(c, &q, &r3, 100, 2, -1, false));
+    assert(get_g(c, &q, &hit, 101, 0, 0, NULL) == 1 && hit.data[hit.len - 1] == 10);
+    assert(get_g(c, &q, &hit, 101, 1, 0, NULL) == 1 && hit.data[hit.len - 1] == 20);
+    assert(get_g(c, &q, &hit, 101, 2, 0, NULL) == 1 && hit.data[hit.len - 1] == 30);
+    assert(!get_g(c, &q, &hit, 101, 3, 0, NULL));
+    /* Group 2 honors its own stale_ttl (20 s). */
+    assert(get_g(c, &q, &hit, 170, 2, 0, NULL) == 2);
+    assert(!get_g(c, &q, &hit, 180, 2, 0, NULL));
+    /* Re-insert group 2 and verify single-group epoch bump only flushes group 2. */
+    uint32_t ep2 = md_cache_epoch(c, 2); assert(ep2 == 1);
+    assert(put_g_ep(c, &q, &r3, 100, 2, -1, false, ep2));
+    uint32_t next_ep2 = md_cache_bump_epoch(c, 2); assert(next_ep2 == 2);
+    assert(get_g(c, &q, &hit, 101, 0, 0, NULL) == 1 && hit.data[hit.len - 1] == 10);
+    assert(get_g(c, &q, &hit, 101, 1, 0, NULL) == 1 && hit.data[hit.len - 1] == 20);
+    assert(!get_g(c, &q, &hit, 101, 2, 0, NULL));
+    /* Stale in-flight write carrying old epoch is rejected; current epoch succeeds. */
+    assert(!put_g_ep(c, &q, &r3, 102, 2, -1, false, ep2));
+    assert(!get_g(c, &q, &hit, 102, 2, 0, NULL));
+    assert(put_g_ep(c, &q, &r3, 102, 2, -1, false, next_ep2));
+    assert(get_g(c, &q, &hit, 102, 2, 0, NULL) == 1 && hit.data[hit.len - 1] == 30);
+    /* Combined non-CN reserve (group 1 + group 2 = 2/4 = 50%) is protected from CN churn. */
+    for (unsigned i = 0; i < 6; ++i) {
+        char name[64]; snprintf(name, sizeof(name), "cn-churn-%u.test", i);
+        md_packet cq, cr; query(&cq, name, 0x0100, 1); positive(&cq, &cr, 60);
+        assert(put_g(c, &cq, &cr, 110 + i, 0, -1, false));
+    }
+    assert(get_g(c, &q, &hit, 120, 1, 0, NULL) == 1 && hit.data[hit.len - 1] == 20);
+    assert(get_g(c, &q, &hit, 120, 2, 0, NULL) == 1 && hit.data[hit.len - 1] == 30);
+    md_cache_stats st; md_cache_get_stats(c, &st);
+    assert(st.epoch[0] == 1 && st.epoch[1] == 1 && st.epoch[2] == 2);
+    assert(st.entries[1] == 1 && st.entries[2] == 1);
+    md_cache_free(c);
+}
 int main(void) {
 #ifndef MD_REGEX_POSIX
     regex_budget_tests();
 #endif
-    regex_profile_tests(); direct_list_regex_tests(); regex_concurrency_tests(); domain_tests(); cache_tests(); stale_and_refresh_tests(); replacement_revocation_tests(); refresh_backoff_tests(); logical_hit_tests(); counter_capacity_tests(); prefetch_and_warm_tests(); concurrency_tests(); nft_tests();
+    regex_profile_tests(); direct_list_regex_tests(); regex_concurrency_tests(); domain_tests(); cache_tests(); stale_and_refresh_tests(); replacement_revocation_tests(); refresh_backoff_tests(); logical_hit_tests(); counter_capacity_tests(); prefetch_and_warm_tests(); multi_group_cache_tests(); concurrency_tests(); nft_tests();
     puts("domain/cache/nftset parser tests passed"); return 0;
 }

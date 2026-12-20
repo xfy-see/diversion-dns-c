@@ -2,6 +2,9 @@
 /* 将 DNS 答案中的 A/AAAA 写入预先存在的 nft set。普通 set 使用有界
  * netlink 批次，interval set 使用 nft CLI 的前缀语法；不创建表或集合。
  * 执行仅支持 Linux，非 Linux 保留配置解析及可移植报文测试能力。 */
+#ifndef MD_NFT_INTERVAL
+#define MD_NFT_INTERVAL 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "mosdns.h"
 #include <arpa/inet.h>
@@ -14,10 +17,12 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#if MD_NFT_INTERVAL
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
+#endif
 #include <sys/socket.h>
 #include <sys/utsname.h>
 #include <stdatomic.h>
@@ -28,7 +33,9 @@
 #include "nft_netlink.h"
 #include <time.h>
 #include <unistd.h>
+#if MD_NFT_INTERVAL
 extern char **environ;
+#endif
 #endif
 
 /* IPv4/IPv6 各保存一个目标；mask 只用于 interval set 的前缀聚合，
@@ -146,6 +153,7 @@ fail:
 }
 
 #ifdef __linux__
+#if MD_NFT_INTERVAL
 /* Use the installed nft program directly, without a shell. All configuration
  * identifiers and generated addresses are validated before nft parses them. */
 static const char *nft_binary(void) {
@@ -154,6 +162,7 @@ static const char *nft_binary(void) {
         if (!access(paths[i], X_OK)) return paths[i];
     return NULL;
 }
+#endif
 static atomic_uint_fast64_t nft_stat_applies, nft_stat_skipped, nft_stat_transactions;
 static uint64_t milliseconds(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -201,6 +210,7 @@ static int nft_worker_leave(md_nft *n, char *err) {
     if (released) snprintf(err, MD_ERROR_SIZE, "release nftset worker: %s", strerror(released));
     return released ? -1 : 0;
 }
+#if MD_NFT_INTERVAL
 /* posix_spawn 直接执行程序，不经 shell；stderr 与 stdout 合并收集。
  * 输入从已生成的文件描述符读取，输出有固定上限；必须同时等到子进程
  * 已回收和输出 EOF。超时或读输出失败时终止并回收尚未退出的子进程。 */
@@ -289,6 +299,7 @@ static int run_nft(const char *binary, char *const argv[], int input,
 }
 /* 64 KiB 输出缓冲放在堆上：musl 默认线程栈只有 128 KiB。 */
 #define NFT_OUTPUT_SIZE 65536u
+#endif
 /* 数据路径的告警（跳过的元素等）按类别限速：每类最多每 10 秒一行，
  * 并附上期间被抑制的条数，避免攻击者或异常回答刷屏日志。 */
 enum { NFT_WARN_OVERLAP, NFT_WARN_ANSWER_CAP, NFT_WARN_KINDS };
@@ -497,6 +508,12 @@ done:
 /* interval 元素按 mask 清零主机位后去重，保存为文本前缀。 */
 #define NFT_ELEMENT_TEXT (INET6_ADDRSTRLEN + 4)
 typedef struct { const nft_target *target; char (*text)[NFT_ELEMENT_TEXT]; size_t count; } nft_prefixes;
+static int count_address(const md_packet *p, const md_rr *rr, void *arg) {
+    (void)p; const nft_target *t = ((const nft_prefixes *)arg)->target;
+    if (!rr->section && rr->class_ == 1 && rr->type == (t->bytes == 4 ? 1 : 28)) ++((nft_prefixes *)arg)->count;
+    return 0;
+}
+#if MD_NFT_INTERVAL
 static int collect_prefix(const md_packet *p, const md_rr *rr, void *arg) {
     nft_prefixes *v = arg;
     if (rr->section || rr->class_ != 1 || rr->type != (v->target->bytes == 4 ? 1 : 28)) return 0;
@@ -513,11 +530,6 @@ static int collect_prefix(const md_packet *p, const md_rr *rr, void *arg) {
     for (size_t i = 0; i < v->count; ++i) if (!strcmp(v->text[i], text)) return 0;
     if (v->count == MD_NL_MAX_KEYS) return -1;
     memcpy(v->text[v->count++], text, sizeof(text)); return 0;
-}
-static int count_address(const md_packet *p, const md_rr *rr, void *arg) {
-    (void)p; const nft_target *t = ((const nft_prefixes *)arg)->target;
-    if (!rr->section && rr->class_ == 1 && rr->type == (t->bytes == 4 ? 1 : 28)) ++((nft_prefixes *)arg)->count;
-    return 0;
 }
 /* nft 对 interval 冲突的诊断形如 "/dev/stdin:1:25-34: Error: interval overlaps
  * with an existing one"（旧内核为 "File exists"）。按列号找到冲突元素的下标；
@@ -573,6 +585,7 @@ done:
     if (file) fclose(file);
     free(v.text); free(column); free(output); return rc;
 }
+#endif
 /* 先确认响应中有目标地址，再访问 nft 元数据。元数据只走 netlink GETSET：
  * 普通 set 直接用 netlink 批次写入（0 次 exec），interval set 用一次 nft -f -。 */
 static int add_target_view(const char *binary, const nft_target *t, const md_packet *r, const md_dns_view *view, uint64_t until, char *err) {
@@ -582,7 +595,14 @@ static int add_target_view(const char *binary, const nft_target *t, const md_pac
     if (nft_records(r, view, count_address, &count, err)) return -1;
     if (!count.count) return 0;
     int rc = add_plain_target(t, r, view, until, err);
-    return rc == NFT_INTERVAL ? add_interval_target(binary, t, r, view, until, err) : rc;
+    if (rc != NFT_INTERVAL) return rc;
+#if MD_NFT_INTERVAL
+    return add_interval_target(binary, t, r, view, until, err);
+#else
+    (void)binary;
+    snprintf(err, MD_ERROR_SIZE, "nftset interval CLI support is disabled in this build");
+    return -1;
+#endif
 }
 static int __attribute__((unused)) add_target(const char *binary, const nft_target *t, const md_packet *r, uint64_t until, char *err) {
     return add_target_view(binary, t, r, NULL, until, err);

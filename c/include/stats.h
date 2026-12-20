@@ -10,6 +10,7 @@ enum { MD_SV_INVALID_UDP, MD_SV_INVALID_TCP, MD_SV_TCP_READ_TIMEOUT,
        MD_SV_TCP_WRITE_TIMEOUT, MD_SV_TCP_LIMIT, MD_SV_TCP_EVICT,
        MD_SV_MEMORY, MD_SV_COUNT };
 md_stats *md_stats_new(const char *path, unsigned interval, md_cache *cache, char *err);
+int md_stats_set_engine(md_stats *s, md_engine *e);
 int md_stats_start(md_stats *s, char *err);
 void md_stats_free(md_stats *s);
 uint64_t md_stats_begin(md_stats *s);

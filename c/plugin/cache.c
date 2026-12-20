@@ -21,7 +21,7 @@ typedef struct cache_entry {
     struct cache_entry *hash_next, *prev, *next;
     uint64_t hash, stored, expires, retained, tick, retry_after, generation;
     size_t key_len, response_len, ttl_count, cost;
-    uint32_t hits, prefetch_left; /* prefetch_left: remaining-TTL threshold, 0 = never */
+    uint32_t hits, prefetch_left, epoch; /* prefetch_left: remaining-TTL threshold, 0 = never */
     unsigned char group, refresh_failures; bool positive, claimed;
     /* exact question key, then a validated DNS response without OPT, then
      * ttl_count big-endian 16-bit TTL offsets (all RRs) recorded at put time,
@@ -39,15 +39,16 @@ typedef struct refresh_entry {
 } refresh_entry;
 struct md_cache {
     pthread_mutex_t lock;
-    size_t capacity, count, bucket_count, refresh_count, group_count[2];
-    uint64_t bytes[2], tick, seed, generation;
+    size_t capacity, count, bucket_count, refresh_count, group_count[MD_MAX_GROUPS];
+    uint64_t bytes[MD_MAX_GROUPS], total_bytes, tick, seed, generation;
+    uint32_t group_epoch[MD_MAX_GROUPS];
     md_cache_options o;
-    cache_entry **buckets, *head[2], *tail[2];
+    cache_entry **buckets, *head[MD_MAX_GROUPS], *tail[MD_MAX_GROUPS];
     refresh_entry **refreshes;
     /* Ghost ring of recently removed keys: hash with the low bit replaced by
      * the removal reason (1 capacity eviction, 0 expiry). Classifies misses. */
     uint64_t ghost[GHOST_SLOTS];
-    _Atomic uint64_t stats[2][MD_CS_COUNT];
+    _Atomic uint64_t stats[MD_MAX_GROUPS][MD_CS_COUNT];
 };
 const char *const md_cache_stat_names[MD_CS_COUNT] = {
     "fresh_hit", "stale_hit", "miss_cold", "miss_evicted", "miss_expired", "bypass",
@@ -60,14 +61,15 @@ static uint64_t hash_key(const uint8_t *key, size_t len) {
     for (size_t i = 0; i < len; ++i) h = (h ^ key[i]) * UINT64_C(1099511628211);
     return h;
 }
-/* key = AD/CD/DO 位 + 原始 QNAME/QTYPE/QCLASS 字节，保留名称大小写。
+/* key = group_id(5 位) | AD/CD/DO(3 位) + 原始 QNAME/QTYPE/QCLASS 字节，保留大小写。
  * 事务 ID 不参与 key；仅缓存标准 IN 查询，压缩问题不能直接复制成 key。
  * 缓存不解释 EDNS 选项：只接受至多一个无选项、版本为 0 且 extended RCODE
  * 为 0 的 OPT（qv->cache_edns_ok，解析请求时同一遍得出）；带 ECS 等选项或
  * 其他记录的查询直接绕过。返回 0 表示此问题不适合缓存。
  * qv 是 q 的一次解析结果；这里只做 O(QNAME) 的标签检查，不再解析整包。 */
-static size_t make_key_q(const md_packet *q, const md_dns_query *qv, uint8_t key[KEY_SIZE]) {
+static size_t make_key_q_group(const md_packet *q, const md_dns_query *qv, unsigned group, uint8_t key[KEY_SIZE]) {
     if (!md_dns_query_ok(q, qv)) return 0;
+    if (group >= MD_MAX_GROUPS) group = MD_CACHE_FOREIGN;
     const md_question *qp = &qv->q;
     if (qp->class_ != 1 || (qp->flags & 0xf800) || md_read16(q->data + 6) || md_read16(q->data + 8) ||
         qp->end < 17 || qp->end - 12 + 1 > KEY_SIZE) return 0;
@@ -81,10 +83,13 @@ static size_t make_key_q(const md_packet *q, const md_dns_query *qv, uint8_t key
         pos += len;
     }
     if (pos + 4 != qp->end || !qv->cache_edns_ok) return 0;
-    key[0] = (uint8_t)(((qp->flags & 0x20) ? 1 : 0) |
+    key[0] = (uint8_t)(((group & 0x1fu) << 3) | ((qp->flags & 0x20) ? 1 : 0) |
                        ((qp->flags & 0x10) ? 2 : 0) | (qp->do_bit ? 4 : 0));
     memcpy(key + 1, q->data + 12, qp->end - 12);
     return qp->end - 12 + 1;
+}
+static size_t make_key_q(const md_packet *q, const md_dns_query *qv, uint8_t key[KEY_SIZE]) {
+    return make_key_q_group(q, qv, qv ? qv->cache_group : 0, key);
 }
 /* 兼容入口用：qv 未解析/不匹配时自行解析一次（结果写入 *local）。 */
 static const md_dns_query *query_view(const md_packet *q, const md_dns_query *qv, md_dns_query *local) {
@@ -98,7 +103,7 @@ static cache_entry *find_entry(md_cache *c, const uint8_t *key, size_t len, uint
     return NULL;
 }
 static void stat_add(md_cache *c, unsigned group, unsigned counter) {
-    if (group < 2 && counter < MD_CS_COUNT) atomic_fetch_add_explicit(&c->stats[group][counter], 1, memory_order_relaxed);
+    if (group < MD_MAX_GROUPS && counter < MD_CS_COUNT) atomic_fetch_add_explicit(&c->stats[group][counter], 1, memory_order_relaxed);
 }
 static void ghost_put(md_cache *c, uint64_t hash, unsigned reason) {
     c->ghost[(hash >> 1) & (GHOST_SLOTS - 1)] = (hash & ~UINT64_C(1)) | reason | UINT64_C(2);
@@ -115,8 +120,8 @@ bool md_cache_peek(md_cache *c, const md_packet *q, const md_dns_query *qv, md_c
     if (!len) return false;
     pthread_mutex_lock(&c->lock);
     cache_entry *e = find_entry(c, key, len, hash_key(key, len));
-    bool found = e != NULL;
-    if (e) *life = (md_cache_lifetime){e->stored, e->expires, e->positive};
+    bool found = e != NULL && e->epoch == c->group_epoch[e->group];
+    if (found) *life = (md_cache_lifetime){e->stored, e->expires, e->positive};
     pthread_mutex_unlock(&c->lock);
     return found;
 }
@@ -136,7 +141,7 @@ static void remove_entry(md_cache *c, cache_entry *e) {
     cache_entry **p = &c->buckets[i];
     while (*p != e) p = &(*p)->hash_next;
     *p = e->hash_next; unlink_lru(c, e); --c->count; --c->group_count[e->group];
-    c->bytes[e->group] -= e->cost; free(e);
+    c->bytes[e->group] -= e->cost; c->total_bytes -= e->cost; free(e);
 }
 /* TTL 加法采用饱和运算，极端时间值不会因整数溢出变成过去的到期点。 */
 static uint64_t deadline(uint64_t now, uint64_t ttl) {
@@ -146,19 +151,27 @@ static uint64_t next_random(md_cache *c) {
     uint64_t x = c->seed ? c->seed : UINT64_C(0x9e3779b97f4a7c15);
     x ^= x << 13; x ^= x >> 7; x ^= x << 17; return c->seed = x;
 }
-/* foreign 份额未超过 reserve 时，CN 一侧的淘汰不触及 foreign 条目。 */
+/* 所有非 CN 组合计份额未超过 reserve 时，CN 一侧的淘汰不触及任何海外/专线条目。 */
 static bool foreign_protected(const md_cache *c) {
     unsigned r = c->o.foreign_reserve_percent;
     if (!r || !c->tail[0]) return false;
-    if ((uint64_t)c->group_count[1] * 100 > (uint64_t)c->capacity * r) return false;
-    if (c->o.max_bytes && c->bytes[1] > c->o.max_bytes / 100 * r) return false;
+    size_t non_cn_entries = 0; uint64_t non_cn_bytes = 0;
+    for (unsigned g = 1; g < MD_MAX_GROUPS; ++g) {
+        non_cn_entries += c->group_count[g];
+        non_cn_bytes += c->bytes[g];
+    }
+    if ((uint64_t)non_cn_entries * 100 > (uint64_t)c->capacity * r) return false;
+    if (c->o.max_bytes && non_cn_bytes > c->o.max_bytes / 100 * r) return false;
     return true;
 }
 static cache_entry *victim(const md_cache *c) {
-    cache_entry *t0 = c->tail[0], *t1 = c->tail[1];
-    if (!t0) return t1;
-    if (!t1 || foreign_protected(c)) return t0;
-    return t0->tick <= t1->tick ? t0 : t1;
+    if (foreign_protected(c)) return c->tail[0];
+    cache_entry *best = NULL;
+    for (unsigned g = 0; g < MD_MAX_GROUPS; ++g) {
+        cache_entry *t = c->tail[g];
+        if (t && (!best || t->tick < best->tick)) best = t;
+    }
+    return best;
 }
 static void evict(md_cache *c, cache_entry *e, uint64_t now) {
     bool dead = now >= e->retained;
@@ -190,7 +203,10 @@ md_cache *md_cache_new_ex(size_t capacity, const md_cache_options *o) {
     if (o) c->o = *o;
     if (!c->o.stale_answer_ttl) c->o.stale_answer_ttl = c->o.lazy_ttl ? 5 : 30;
     c->seed = (uint64_t)(uintptr_t)c ^ UINT64_C(0x2545f4914f6cdd1d);
-    for (unsigned g = 0; g < 2; ++g) for (unsigned i = 0; i < MD_CS_COUNT; ++i) atomic_init(&c->stats[g][i], 0);
+    for (unsigned g = 0; g < MD_MAX_GROUPS; ++g) {
+        c->group_epoch[g] = 1;
+        for (unsigned i = 0; i < MD_CS_COUNT; ++i) atomic_init(&c->stats[g][i], 0);
+    }
     return c;
 }
 /* 返回 0 未命中、1 新鲜、2 stale。持锁期间复制完整报文并更新 LRU；
@@ -207,15 +223,16 @@ int md_cache_get_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, md_
                     uint64_t now, unsigned group, unsigned flags, md_cache_hit *info) {
     if (info) info->prefetch_due = false;
     if (!c || !r) return 0;
-    if (group > 1) group = 1;
+    if (group >= MD_MAX_GROUPS) group = MD_CACHE_FOREIGN;
     md_dns_query local; qv = query_view(q, qv, &local);
-    uint8_t key[KEY_SIZE]; size_t len = qv ? make_key_q(q, qv, key) : 0;
+    uint8_t key[KEY_SIZE]; size_t len = qv ? make_key_q_group(q, qv, group, key) : 0;
     if (!len) { if (flags & MD_CACHE_COUNT) stat_add(c, group, MD_CS_BYPASS); return 0; }
     uint64_t h = hash_key(key, len); int hit = 0; unsigned reason = MD_CS_COLD; bool due = false;
     pthread_mutex_lock(&c->lock);
     cache_entry *e = find_entry(c, key, len, h);
-    if (e && now >= e->retained) { ghost_put(c, e->hash, 0); remove_entry(c, e); e = NULL; reason = MD_CS_EXPIRED; }
-    else if (!e) reason = ghost_reason(c, h);
+    if (e && (now >= e->retained || e->epoch != c->group_epoch[e->group])) {
+        ghost_put(c, e->hash, 0); remove_entry(c, e); e = NULL; reason = MD_CS_EXPIRED;
+    } else if (!e) reason = ghost_reason(c, h);
     if (e) {
         hit = now >= e->expires ? 2 : 1;
         uint64_t age = now >= e->stored ? now - e->stored : 0;
@@ -271,9 +288,12 @@ static void revoke_answer(md_cache *c, const uint8_t *key, size_t len, uint64_t 
 bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, const md_packet *r,
                      const md_dns_view *rv, uint64_t now, const md_cache_put_opts *po) {
     if (!c || !r || !rv || r->len < 12 || (md_read16(r->data + 2) & 0x0200)) return false;
-    unsigned group = po && po->group ? 1 : 0; bool refresh = po && po->refresh;
+    unsigned group = po ? (po->group < MD_MAX_GROUPS ? po->group : MD_CACHE_FOREIGN)
+                        : (qv && qv->cache_group < MD_MAX_GROUPS ? qv->cache_group : MD_CACHE_CN);
+    bool refresh = po && po->refresh;
+    uint32_t expected_epoch = po ? po->expected_epoch : 0;
     md_dns_query local; qv = query_view(q, qv, &local);
-    uint8_t key[KEY_SIZE]; size_t len = qv ? make_key_q(q, qv, key) : 0;
+    uint8_t key[KEY_SIZE]; size_t len = qv ? make_key_q_group(q, qv, group, key) : 0;
     if (!len || !md_dns_view_matches(q, &qv->q, r, rv)) return false;
     bool same_question = rv->q.end - 12 == len - 1 && !memcmp(r->data + 12, key + 1, len - 1);
     if (rv->signed_) return false;
@@ -325,10 +345,13 @@ bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, co
     /* 报文检查和分配放在锁外；持锁后一次性替换同 key 条目并执行
      * LRU 容量淘汰，其他读者只能看到完整的旧项或完整的新项。 */
     pthread_mutex_lock(&c->lock);
+    if (expected_epoch && expected_epoch != c->group_epoch[group]) {
+        pthread_mutex_unlock(&c->lock); free(e); return false;
+    }
     cache_entry *old = find_entry(c, key, len, e->hash);
     /* 后台刷新得到 SERVFAIL 时，硬截止前保留仍有效的正向旧答案；
      * NXDOMAIN、NODATA 与地址变化是合法新答案，正常替换。 */
-    if (refresh && old && old->positive && rcode == 2 && now < old->retained) {
+    if (refresh && old && old->epoch == c->group_epoch[group] && old->positive && rcode == 2 && now < old->retained) {
         pthread_mutex_unlock(&c->lock); free(e); return false;
     }
     if (positive && c->o.prefetch_percent && ttl >= 2) {
@@ -342,15 +365,15 @@ bool md_cache_put_ex(md_cache *c, const md_packet *q, const md_dns_query *qv, co
     }
     if (old) remove_entry(c, old);
     while (c->count && (c->count >= c->capacity ||
-           (c->o.max_bytes && c->bytes[0] + c->bytes[1] + cost > c->o.max_bytes))) {
+           (c->o.max_bytes && c->total_bytes + cost > c->o.max_bytes))) {
         cache_entry *v = victim(c);
         if (!v) break;
         evict(c, v, now);
     }
     size_t i = e->hash & (c->bucket_count - 1);
-    e->generation = ++c->generation;
+    e->generation = ++c->generation; e->epoch = c->group_epoch[group];
     e->hash_next = c->buckets[i]; c->buckets[i] = e; push_front(c, e);
-    ++c->count; ++c->group_count[group]; c->bytes[group] += cost;
+    ++c->count; ++c->group_count[group]; c->bytes[group] += cost; c->total_bytes += cost;
     pthread_mutex_unlock(&c->lock);
     return true;
 not_stored:
@@ -364,17 +387,37 @@ void md_cache_put(md_cache *c, const md_packet *q, const md_packet *r, uint64_t 
     if (v && !md_dns_view_parse(r, v, NULL)) md_cache_put_view(c, q, r, v, now);
     free(v);
 }
+uint32_t md_cache_epoch(md_cache *c, unsigned group) {
+    if (!c || group >= MD_MAX_GROUPS) return 0;
+    pthread_mutex_lock(&c->lock);
+    uint32_t ep = c->group_epoch[group];
+    pthread_mutex_unlock(&c->lock);
+    return ep;
+}
+uint32_t md_cache_bump_epoch(md_cache *c, unsigned group) {
+    if (!c || group >= MD_MAX_GROUPS) return 0;
+    pthread_mutex_lock(&c->lock);
+    uint32_t ep = ++c->group_epoch[group];
+    if (!ep) ep = ++c->group_epoch[group];
+    while (c->head[group]) remove_entry(c, c->head[group]);
+    pthread_mutex_unlock(&c->lock);
+    return ep;
+}
 void md_cache_count(md_cache *c, unsigned group, unsigned counter) {
-    if (c) stat_add(c, group > 1 ? 1 : group, counter);
+    if (c) stat_add(c, group >= MD_MAX_GROUPS ? MD_CACHE_FOREIGN : group, counter);
 }
 void md_cache_get_stats(md_cache *c, md_cache_stats *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
     if (!c) return;
-    for (unsigned g = 0; g < 2; ++g)
+    for (unsigned g = 0; g < MD_MAX_GROUPS; ++g)
         for (unsigned i = 0; i < MD_CS_COUNT; ++i) s->v[g][i] = atomic_load_explicit(&c->stats[g][i], memory_order_relaxed);
     pthread_mutex_lock(&c->lock);
-    for (unsigned g = 0; g < 2; ++g) { s->entries[g] = c->group_count[g]; s->bytes[g] = c->bytes[g]; }
+    for (unsigned g = 0; g < MD_MAX_GROUPS; ++g) {
+        s->entries[g] = c->group_count[g];
+        s->bytes[g] = c->bytes[g];
+        s->epoch[g] = c->group_epoch[g];
+    }
     pthread_mutex_unlock(&c->lock);
 }
 /* 名称只允许 LDH、下划线和星号，其他字节（含点和空白）不导出，
@@ -402,13 +445,19 @@ size_t md_cache_hot_names(md_cache *c, char *out, size_t out_size, size_t max) {
     if (!c || !out || !out_size) return 0;
     out[0] = 0; size_t used = 0, lines = 0;
     pthread_mutex_lock(&c->lock);
-    cache_entry *at[2] = {c->head[0], c->head[1]};
-    /* Merge both group lists by recency so the newest hot names win. */
-    while (lines < max && (at[0] || at[1])) {
-        unsigned g = !at[0] ? 1 : !at[1] ? 0 : at[0]->tick >= at[1]->tick ? 0 : 1;
-        cache_entry *e = at[g]; at[g] = e->next;
+    cache_entry *at[MD_MAX_GROUPS];
+    for (unsigned g = 0; g < MD_MAX_GROUPS; ++g) at[g] = c->head[g];
+    /* Merge all group lists by recency so the newest hot names win. */
+    while (lines < max) {
+        unsigned best_g = MD_MAX_GROUPS;
+        for (unsigned g = 0; g < MD_MAX_GROUPS; ++g) {
+            if (at[g] && (best_g == MD_MAX_GROUPS || at[g]->tick > at[best_g]->tick)) best_g = g;
+        }
+        if (best_g == MD_MAX_GROUPS) break;
+        cache_entry *e = at[best_g]; at[best_g] = e->next;
         char name[256]; uint16_t type;
-        if (!e->hits || !key_name(e->bytes, e->key_len, name, sizeof(name), &type) || (type != 1 && type != 28)) continue;
+        if (!e->hits || e->epoch != c->group_epoch[e->group] ||
+            !key_name(e->bytes, e->key_len, name, sizeof(name), &type) || (type != 1 && type != 28)) continue;
         int n = snprintf(out + used, out_size - used, "%u %u %s\n", (unsigned)(e->bytes[0] & 7), (unsigned)type, name);
         if (n < 0 || (size_t)n >= out_size - used) { out[used] = 0; break; }
         used += (size_t)n; ++lines;
@@ -502,7 +551,7 @@ done:
 void md_cache_free(md_cache *c) {
     if (!c) return;
     /* The owning engine must join its refresh workers before destruction. */
-    for (unsigned g = 0; g < 2; ++g) {
+    for (unsigned g = 0; g < MD_MAX_GROUPS; ++g) {
         cache_entry *e = c->head[g];
         while (e) { cache_entry *next = e->next; free(e); e = next; }
     }

@@ -349,3 +349,40 @@ targets before CN-IP/CN-site direct rules and after local/transport exemptions.
 Without these options classification and memory allocation remain unchanged.
 Changes require a service restart; stale CN cache entries are not retained.
 This feature does not depend on dnsmasq-full.
+
+## 多分组路由、独立缓存命名空间与按组失效
+
+支持在原有 `cn`（组 0）和 `foreign`（组 1）之外，新增最多 **6 个自定义命名分组**（总上限 `MD_MAX_GROUPS = 8`），以单进程替代多个缓存/转发实例。旧配置文件无需任何修改。
+
+### 配置键（`group.<name>.<field>`）
+
+- `<name>` 为 `1..16` 位 `[a-z0-9][a-z0-9_-]*`（`cn` 与 `foreign` 为保留名，沿用顶层键）。
+- 可重复字段（每项上限 64）：`domain_file`、`upstream`、`listen_udp`、`listen_tcp`。
+- 单值字段：`mark`（支持十六进制）、`interface`、`concurrent`（`1..3`）、`filter_aaaa`（`0` 或 `1`）、`stale_ttl`（`0..86400`，默认继承 `cache_stale_ttl`，不能与 `cache_lazy_ttl` 共用）、`workers`（`1..16`，默认取 `min(--cpu, 2)`）、`nftset_ipv4`、`nftset_ipv6`。
+- 每个自定义组至少配置一个 `upstream`，以及至少一个 `domain_file` 或专属 `listen_udp`/`listen_tcp`。
+- 全局控制接口：`control_socket=/absolute/path.sock`（绝对路径，2–100 字节，创建权限 `0600`；若路径已存在且非 Unix socket 则拒绝启动且不删除原文件）。
+
+### 路由优先级与行为契约
+
+1. **专属 listener 绑定**（`group.<name>.listen_udp` / `listen_tcp`）直接进入对应组；
+2. **自定义专线组**（按配置首次出现顺序）；
+3. **兼容 `tunnel_domain_file`**；
+4. **`cn_domain_file`**（组 0）；
+5. **默认 `foreign` 组**（组 1）。
+
+- **`filter_aaaa=1`**：命中该组且查询为 `IN AAAA` 时，在事件循环直接合成保留原问题段的空 `NOERROR` 响应，不查上游、不写缓存、不写 `nftset`。
+- **缓存隔离与保底**：查询键首字节 `key[0]` 高 5 位编码 `group_id`（零长度膨胀），哈希表、刷新去重、ghost 环按组严格隔离；`cache_foreign_reserve_percent` 联合保护所有非 CN 组（组 `1..7`）的总份额。
+- **故障隔离**：每个启用分组拥有独立的 worker lane 与 `MAX_JOBS=64` 队列配额，单条专线超时不会阻塞 CN 或其他分组。
+- **按组 `epoch` 失效**：
+  ```sh
+  mosdns-c flush -s /var/run/diversion-dns.sock jp          # 仅失效 jp 组
+  mosdns-c flush -c /etc/diversion-dns/config.conf all-foreign  # 失效除 cn 外全部组
+  mosdns-c flush -s /var/run/diversion-dns.sock all         # 失效全部组
+  ```
+  递增目标组 `epoch` 并释放旧条目，且拒绝跨 `flush` 的在途旧上游响应写回缓存。
+- **统计兼容性**：`stats_file` 保持 `diversion-dns-stats-v1`、12 项 `breakdown` 与 `cache_engine`（非 CN 组汇总进 `foreign`），并附加输出 `groups` 数组与 `cache_groups` 对象。
+
+### 可选编译裁剪宏
+
+- `-DMD_DOMAIN_KEYWORD=0`：禁用 `keyword:` 规则加载与扫描（默认 `1`）。
+- `-DMD_NFT_INTERVAL=0`：裁剪 `interval` 集合的 `posix_spawn("nft -f -")` CLI 路径（默认 `1`），仅保留纯 Netlink `/32`、`/128` 写入。

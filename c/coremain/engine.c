@@ -42,6 +42,7 @@ typedef enum {
     CACHE_WARM_FILE, CACHE_WARM_MAX, CACHE_WARM_QPS, CACHE_WARM_SAVE,
     CACHE_KEEP_FILE, CACHE_KEEP_QPS, CACHE_KEEP_PERCENT,
     STATS_FILE, STATS_INTERVAL, TUNNEL_FILE, TUNNEL_NFT4, TUNNEL_NFT6,
+    CONTROL_SOCKET,
     KEY_COUNT
 } config_key;
 static const char *const key_names[KEY_COUNT] = {
@@ -55,16 +56,45 @@ static const char *const key_names[KEY_COUNT] = {
     "cache_prefetch_percent", "cache_prefetch_max", "cache_max_bytes", "cache_foreign_reserve_percent",
     "cache_warm_file", "cache_warm_max", "cache_warm_qps", "cache_warm_save_interval",
     "cache_keep_file", "cache_keep_qps", "cache_keep_percent",
-    "stats_file", "stats_interval", "tunnel_domain_file", "tunnel_nftset_ipv4", "tunnel_nftset_ipv6"
+    "stats_file", "stats_interval", "tunnel_domain_file", "tunnel_nftset_ipv4", "tunnel_nftset_ipv6",
+    "control_socket"
 };
 /* 可重复（列表）键；其余键只能出现一次。 */
 static bool list_key(size_t k) { return k <= FOREIGN_UPSTREAM || k == CACHE_STALE_OVERRIDE || k == TUNNEL_FILE; }
 #define STALE_OVERRIDE_MAX 8
+#define CUSTOM_GROUP_MAX (MD_MAX_GROUPS - 2u)
+#define GROUP_NAME_MAX 16u
+typedef enum {
+    GF_DOMAIN_FILE, GF_UPSTREAM, GF_LISTEN_UDP, GF_LISTEN_TCP,
+    GF_MARK, GF_INTERFACE, GF_CONCURRENT, GF_FILTER_AAAA,
+    GF_STALE_TTL, GF_WORKERS, GF_NFT4, GF_NFT6,
+    GF_COUNT
+} group_field;
+static const char *const group_field_names[GF_COUNT] = {
+    "domain_file", "upstream", "listen_udp", "listen_tcp",
+    "mark", "interface", "concurrent", "filter_aaaa",
+    "stale_ttl", "workers", "nftset_ipv4", "nftset_ipv6"
+};
+static bool group_list_field(size_t f) { return f <= GF_LISTEN_TCP; }
 typedef struct { char *text; size_t line; } config_value;
 typedef struct { config_value values[CONFIG_LIST_MAX]; size_t count; } config_values;
-typedef struct { config_values keys[KEY_COUNT]; size_t last_line; } config;
+typedef struct { char name[GROUP_NAME_MAX + 1]; size_t first_line; config_values fields[GF_COUNT]; } custom_group_config;
+typedef struct {
+    config_values keys[KEY_COUNT];
+    custom_group_config custom[CUSTOM_GROUP_MAX];
+    size_t custom_count;
+    size_t last_line;
+} config;
 typedef struct refresh_job refresh_job;
 typedef struct { md_upstream *items; size_t count; unsigned concurrent; } upstream_group;
+typedef struct {
+    char name[GROUP_NAME_MAX + 1];
+    md_domain *domains;
+    upstream_group upstream;
+    md_nft *nft;
+    bool filter_aaaa;
+    unsigned workers; /* 0 = follow global --cpu */
+} routing_group;
 typedef struct { uint32_t seconds; md_domain *domains; } stale_override;
 #define KEEP_MAX 256u
 #define KEEP_FILE_MAX 65536u
@@ -75,10 +105,13 @@ typedef struct {
 } keep_entry;
 struct md_engine {
     md_stats *stats;
-    md_domain *cn, *tunnel;
+    routing_group groups[MD_MAX_GROUPS];
+    size_t group_count;
+    uint32_t group_epoch[MD_MAX_GROUPS];
+    md_domain *tunnel;
     md_cache *cache;
-    md_nft *nft, *tunnel_nft;
-    upstream_group upstreams[2]; /* 0 CN, 1 foreign */
+    md_nft *tunnel_nft;
+    char *control_socket;
     md_listener *listeners; size_t listener_count;
     md_server_limits limits;
     bool check, stopping, runtime_started;
@@ -100,7 +133,8 @@ struct refresh_job {
     md_engine *engine;
     md_packet query;
     md_dns_query qv; /* 前台请求解析结果的副本，刷新线程不再解析请求 */
-    bool cn, done, prefetch;
+    unsigned group;
+    bool done, prefetch;
     refresh_job *next;
 };
 
@@ -125,6 +159,56 @@ static char *trim(char *text) {
 static void config_free(config *c) {
     for (size_t k = 0; k < KEY_COUNT; k++)
         for (size_t i = 0; i < c->keys[k].count; i++) free(c->keys[k].values[i].text);
+    for (size_t g = 0; g < c->custom_count; g++)
+        for (size_t f = 0; f < GF_COUNT; f++)
+            for (size_t i = 0; i < c->custom[g].fields[f].count; i++)
+                free(c->custom[g].fields[f].values[i].text);
+}
+static bool valid_group_name(const char *s) {
+    size_t n = strlen(s);
+    if (!n || n > GROUP_NAME_MAX) return false;
+    unsigned char first = (unsigned char)s[0];
+    if (!((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9'))) return false;
+    for (size_t i = 1; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+    }
+    return true;
+}
+static int parse_group_line(config *c, const char *key, const char *value, const char *path, size_t line, char *err) {
+    const char *rest = key + 6; /* skip "group." */
+    const char *dot = strchr(rest, '.');
+    if (!dot || dot == rest || !dot[1] || strchr(dot + 1, '.'))
+        return config_error(err, path, line, "expected group.<name>.<field>");
+    size_t name_len = (size_t)(dot - rest);
+    if (name_len > GROUP_NAME_MAX)
+        return config_error(err, path, line, "group name exceeds 16 bytes");
+    char name[GROUP_NAME_MAX + 1];
+    memcpy(name, rest, name_len); name[name_len] = 0;
+    if (!valid_group_name(name))
+        return config_error(err, path, line, "invalid group name (1..16 bytes, [a-z0-9][a-z0-9_-]*)");
+    if (!strcmp(name, "cn") || !strcmp(name, "foreign"))
+        return config_error(err, path, line, "cn and foreign use top-level keys");
+    const char *field = dot + 1;
+    size_t f;
+    for (f = 0; f < GF_COUNT; f++) if (!strcmp(field, group_field_names[f])) break;
+    if (f == GF_COUNT) return config_error(err, path, line, "unknown group field");
+    size_t g;
+    for (g = 0; g < c->custom_count; g++) if (!strcmp(c->custom[g].name, name)) break;
+    if (g == c->custom_count) {
+        if (c->custom_count >= CUSTOM_GROUP_MAX)
+            return config_error(err, path, line, "custom groups exceed 6");
+        g = c->custom_count++;
+        strcpy(c->custom[g].name, name);
+        c->custom[g].first_line = line;
+    }
+    config_values *v = &c->custom[g].fields[f];
+    if ((!group_list_field(f) && v->count) || v->count == CONFIG_LIST_MAX)
+        return config_error(err, path, line, !group_list_field(f) ? "duplicate single-value group field" : "group list exceeds 64 entries");
+    char *copy = strdup(value);
+    if (!copy) return config_error(err, path, line, "out of memory");
+    v->values[v->count++] = (config_value){copy, line};
+    return 0;
 }
 static int parse_line(config *c, char *text, const char *path, size_t line, char *err) {
     char *key = trim(text);
@@ -133,6 +217,7 @@ static int parse_line(config *c, char *text, const char *path, size_t line, char
     if (!equal) return config_error(err, path, line, "expected key=value");
     *equal = 0; key = trim(key); char *value = trim(equal + 1);
     if (!*value) return config_error(err, path, line, "empty value");
+    if (!strncmp(key, "group.", 6)) return parse_group_line(c, key, value, path, line, err);
     size_t k;
     for (k = 0; k < KEY_COUNT; k++) if (!strcmp(key, key_names[k])) break;
     if (k == KEY_COUNT) return config_error(err, path, line, "unknown configuration key");
@@ -201,6 +286,32 @@ static int config_number(const config *c, config_key key, uint32_t fallback, uin
     }
     return 0;
 }
+static int values_number(const config_values *v, const char *label, uint32_t fallback, uint32_t min, uint32_t max, bool hex, uint32_t *out, const char *path, size_t last_line, char *err) {
+    if (!v->count) { *out = fallback; return 0; }
+    if (number(v->values[0].text, max, hex, out) || *out < min) {
+        char detail[160]; snprintf(detail, sizeof(detail), "invalid number for %s (range %u..%u)", label, min, max);
+        return config_error(err, path, v->values[0].line ? v->values[0].line : last_line, detail);
+    }
+    return 0;
+}
+static int check_interface(const char *device, const char *path, size_t line, char *err) {
+    if (strlen(device) >= 64 || strpbrk(device, " /\\\t\r\n\v\f"))
+        return config_error(err, path, line, "invalid interface (1..63 bytes, no whitespace or slash)");
+    for (const unsigned char *p = (const unsigned char *)device; *p; p++)
+        if (*p < 33 || *p > 126) return config_error(err, path, line, "interface must use printable ASCII");
+    return 0;
+}
+static int init_upstream_group(upstream_group *group, const config_values *addresses, uint32_t mark, const char *device, uint32_t concurrent, const char *path, size_t line, char *err) {
+    group->count = addresses->count; group->concurrent = concurrent;
+    group->items = calloc(group->count, sizeof(*group->items));
+    if (!group->items) return config_error(err, path, line, "out of memory");
+    for (size_t i = 0; i < group->count; i++) {
+        const config_value *v = &addresses->values[i];
+        if (md_upstream_init(&group->items[i], v->text, NULL, mark, device, err))
+            return config_error(err, path, v->line, err);
+    }
+    return 0;
+}
 static int build_upstreams(md_engine *e, const config *c, bool foreign, const char *path, char *err) {
     config_key addresses = foreign ? FOREIGN_UPSTREAM : CN_UPSTREAM;
     config_key mark_key = foreign ? FOREIGN_MARK : CN_MARK;
@@ -209,18 +320,29 @@ static int build_upstreams(md_engine *e, const config *c, bool foreign, const ch
     const char *device = value(c, device_key); uint32_t mark, concurrent;
     if (config_number(c, mark_key, 0, 0, UINT32_MAX, true, &mark, path, err) ||
         config_number(c, concurrent_key, 1, 1, 3, false, &concurrent, path, err)) return -1;
-    if (strlen(device) >= 64 || strpbrk(device, " /\\\t\r\n\v\f"))
-        return config_error(err, path, key_line(c, device_key), "invalid interface (1..63 bytes, no whitespace or slash)");
-    for (const unsigned char *p = (const unsigned char *)device; *p; p++)
-        if (*p < 33 || *p > 126) return config_error(err, path, key_line(c, device_key), "interface must use printable ASCII");
-    upstream_group *group = &e->upstreams[foreign ? 1 : 0];
-    group->count = c->keys[addresses].count; group->concurrent = concurrent;
-    group->items = calloc(group->count, sizeof(*group->items));
-    if (!group->items) return config_error(err, path, key_line(c, addresses), "out of memory");
-    for (size_t i = 0; i < group->count; i++) {
-        const config_value *v = &c->keys[addresses].values[i];
-        if (md_upstream_init(&group->items[i], v->text, NULL, mark, device, err))
-            return config_error(err, path, v->line, err);
+    if (check_interface(device, path, key_line(c, device_key), err)) return -1;
+    return init_upstream_group(&e->groups[foreign ? 1 : 0].upstream, &c->keys[addresses], mark, device, concurrent, path, key_line(c, addresses), err);
+}
+static int append_listeners(md_engine *e, size_t *n, const config_values *list, bool tcp, size_t entry, uint32_t idle, const char *path, char *err) {
+    for (size_t i = 0; i < list->count; i++) {
+        const config_value *v = &list->values[i];
+        struct sockaddr_storage addr; socklen_t len;
+        if (strlen(v->text) >= sizeof(e->listeners[*n].listen) ||
+            (v->text[0] == ':' && !strchr(v->text+1, ':')) ||
+            md_parse_address(v->text, 53, &addr, &len, err))
+            return config_error(err, path, v->line, "invalid numeric listener address");
+        if ((addr.ss_family == AF_INET && !((struct sockaddr_in *)&addr)->sin_port) ||
+            (addr.ss_family == AF_INET6 && !((struct sockaddr_in6 *)&addr)->sin6_port))
+            return config_error(err, path, v->line, "listener port must be nonzero");
+        for (size_t j = 0; j < *n; j++) if (e->listeners[j].tcp == tcp) {
+            struct sockaddr_storage previous; socklen_t previous_len;
+            if (!md_parse_address(e->listeners[j].listen, 53, &previous, &previous_len, err) &&
+                len == previous_len && !memcmp(&addr, &previous, len))
+                return config_error(err, path, v->line, "duplicate listener address");
+        }
+        strcpy(e->listeners[*n].listen, v->text);
+        e->listeners[*n].tcp = tcp; e->listeners[*n].idle_timeout = idle;
+        e->listeners[(*n)++].entry = entry;
     }
     return 0;
 }
@@ -228,31 +350,17 @@ static int build_listeners(md_engine *e, const config *c, const char *path, char
     uint32_t idle;
     if (config_number(c, TCP_IDLE, 30, 1, 86400, false, &idle, path, err)) return -1;
     e->listener_count = c->keys[LISTEN_UDP].count + c->keys[LISTEN_TCP].count;
+    for (size_t g = 0; g < c->custom_count; g++)
+        e->listener_count += c->custom[g].fields[GF_LISTEN_UDP].count + c->custom[g].fields[GF_LISTEN_TCP].count;
     if (e->listener_count > 64) return config_error(err, path, c->last_line, "combined UDP/TCP listener count exceeds 64");
     e->listeners = calloc(e->listener_count, sizeof(*e->listeners));
     if (!e->listeners) return config_error(err, path, c->last_line, "out of memory");
     size_t n = 0;
-    for (unsigned kind = LISTEN_UDP; kind <= LISTEN_TCP; kind++) {
-        for (size_t i = 0; i < c->keys[kind].count; i++) {
-            const config_value *v = &c->keys[kind].values[i];
-            struct sockaddr_storage addr; socklen_t len;
-            if (strlen(v->text) >= sizeof(e->listeners[n].listen) ||
-                (v->text[0] == ':' && !strchr(v->text+1, ':')) ||
-                md_parse_address(v->text, 53, &addr, &len, err))
-                return config_error(err, path, v->line, "invalid numeric listener address");
-            if ((addr.ss_family == AF_INET && !((struct sockaddr_in *)&addr)->sin_port) ||
-                (addr.ss_family == AF_INET6 && !((struct sockaddr_in6 *)&addr)->sin6_port))
-                return config_error(err, path, v->line, "listener port must be nonzero");
-            for (size_t j = 0; j < n; j++) if (e->listeners[j].tcp == (kind == LISTEN_TCP)) {
-                struct sockaddr_storage previous; socklen_t previous_len;
-                if (!md_parse_address(e->listeners[j].listen, 53, &previous, &previous_len, err) &&
-                    len == previous_len && !memcmp(&addr, &previous, len))
-                    return config_error(err, path, v->line, "duplicate listener address");
-            }
-            strcpy(e->listeners[n].listen, v->text);
-            e->listeners[n].tcp = kind == LISTEN_TCP; e->listeners[n].idle_timeout = idle;
-            e->listeners[n++].entry = 0;
-        }
+    if (append_listeners(e, &n, &c->keys[LISTEN_UDP], false, 0, idle, path, err) ||
+        append_listeners(e, &n, &c->keys[LISTEN_TCP], true, 0, idle, path, err)) return -1;
+    for (size_t g = 0; g < c->custom_count; g++) {
+        if (append_listeners(e, &n, &c->custom[g].fields[GF_LISTEN_UDP], false, 2 + g, idle, path, err) ||
+            append_listeners(e, &n, &c->custom[g].fields[GF_LISTEN_TCP], true, 2 + g, idle, path, err)) return -1;
     }
     /* 排队超过 queue_timeout_ms 的任务不再访问上游；TCP 一帧须在读期限内收完，
      * 一个回复须在写期限内写完；连接数超限时淘汰最久无活动的空闲连接。 */
@@ -351,12 +459,73 @@ static int build_cache(md_engine *e, const config *c, uint32_t capacity, uint32_
     }
     md_cache_options o = {0};
     o.lazy_ttl = lazy; o.stale_ttl[MD_CACHE_CN] = stale_cn; o.stale_ttl[MD_CACHE_FOREIGN] = stale;
+    for (size_t g = 0; g < c->custom_count; g++) {
+        const config_values *sv = &c->custom[g].fields[GF_STALE_TTL];
+        if (sv->count) {
+            if (lazy) return config_error(err, path, sv->values[0].line, "cache_lazy_ttl cannot be combined with group stale_ttl");
+            uint32_t gstale;
+            if (values_number(sv, "group stale_ttl", stale, 0, 86400, false, &gstale, path, c->last_line, err)) return -1;
+            o.stale_ttl[2 + g] = gstale;
+        } else {
+            o.stale_ttl[2 + g] = stale;
+        }
+    }
     o.stale_answer_ttl = answer; o.max_bytes = max_bytes; o.foreign_reserve_percent = reserve; o.prefetch_percent = prefetch;
     if (capacity && !e->check && !(e->cache = md_cache_new_ex(capacity, &o)))
         return config_error(err, path, key_line(c, CACHE_SIZE), "cannot allocate cache");
     return 0;
 }
+static int build_custom_group(md_engine *e, const custom_group_config *gc, size_t idx, uint32_t capacity, const char *path, size_t last_line, char *err) {
+    routing_group *g = &e->groups[idx];
+    strcpy(g->name, gc->name);
+    if (!gc->fields[GF_UPSTREAM].count)
+        return config_error(err, path, gc->first_line, "group requires at least one upstream");
+    if (!gc->fields[GF_DOMAIN_FILE].count && !gc->fields[GF_LISTEN_UDP].count && !gc->fields[GF_LISTEN_TCP].count)
+        return config_error(err, path, gc->first_line, "group requires domain_file or listen_udp/listen_tcp");
+    if (gc->fields[GF_STALE_TTL].count && !capacity)
+        return config_error(err, path, gc->fields[GF_STALE_TTL].values[0].line, "group stale_ttl requires nonzero cache_size");
+    uint32_t mark, concurrent, filter_aaaa, workers;
+    if (values_number(&gc->fields[GF_MARK], "group mark", 0, 0, UINT32_MAX, true, &mark, path, last_line, err) ||
+        values_number(&gc->fields[GF_CONCURRENT], "group concurrent", 1, 1, 3, false, &concurrent, path, last_line, err) ||
+        values_number(&gc->fields[GF_FILTER_AAAA], "group filter_aaaa", 0, 0, 1, false, &filter_aaaa, path, last_line, err) ||
+        values_number(&gc->fields[GF_WORKERS], "group workers", 0, 1, 16, false, &workers, path, last_line, err)) return -1;
+    const char *device = gc->fields[GF_INTERFACE].count ? gc->fields[GF_INTERFACE].values[0].text : "";
+    size_t dev_line = gc->fields[GF_INTERFACE].count ? gc->fields[GF_INTERFACE].values[0].line : gc->first_line;
+    if (check_interface(device, path, dev_line, err)) return -1;
+    if (init_upstream_group(&g->upstream, &gc->fields[GF_UPSTREAM], mark, device, concurrent, path, gc->fields[GF_UPSTREAM].values[0].line, err)) return -1;
+    g->filter_aaaa = filter_aaaa != 0;
+    g->workers = workers;
+    if (gc->fields[GF_DOMAIN_FILE].count) {
+        if (!(g->domains = md_domain_new())) return config_error(err, path, gc->fields[GF_DOMAIN_FILE].values[0].line, "out of memory");
+        for (size_t i = 0; i < gc->fields[GF_DOMAIN_FILE].count; i++) {
+            const config_value *v = &gc->fields[GF_DOMAIN_FILE].values[i];
+            if (md_domain_load(g->domains, v->text, err)) return config_error(err, path, v->line, err);
+        }
+    }
+    char nft[1025] = "";
+    for (unsigned k = GF_NFT4; k <= GF_NFT6; k++) if (gc->fields[k].count) {
+        const config_value *v = &gc->fields[k].values[0];
+        if (validate_nft(v->text, k == GF_NFT6, err)) return config_error(err, path, v->line, err);
+        if (*nft) strcat(nft, " ");
+        strcat(nft, v->text);
+    }
+    if (*nft && !(g->nft = md_nft_new(nft, err))) return config_error(err, path, gc->first_line, err);
+    return 0;
+}
+static bool valid_control_socket(const char *s) {
+    size_t n = strlen(s);
+    if (s[0] != '/' || n < 2 || n > 100) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 33 || c > 126) return false;
+    }
+    return true;
+}
 static int build_config(md_engine *e, const config *c, const char *path, char *err) {
+    strcpy(e->groups[0].name, "cn");
+    strcpy(e->groups[1].name, "foreign");
+    e->group_count = 2 + c->custom_count;
+    for (size_t g = 0; g < MD_MAX_GROUPS; g++) e->group_epoch[g] = 1;
     if (!c->keys[LISTEN_UDP].count && !c->keys[LISTEN_TCP].count)
         return config_error(err, path, c->last_line, "at least one listen_udp or listen_tcp is required");
     for (config_key k = CN_FILE; k <= FOREIGN_UPSTREAM; k++) if (!c->keys[k].count) {
@@ -367,15 +536,24 @@ static int build_config(md_engine *e, const config *c, const char *path, char *e
     if (config_number(c, CACHE_SIZE, 1024, 0, 10000000, false, &capacity, path, err) ||
         config_number(c, CACHE_LAZY, 0, 0, UINT32_MAX, false, &lazy, path, err)) return -1;
     if (!capacity && lazy) return config_error(err, path, key_line(c, CACHE_LAZY), "cache_lazy_ttl requires nonzero cache_size");
+    const char *ctrl = value(c, CONTROL_SOCKET);
+    if (*ctrl) {
+        if (!valid_control_socket(ctrl))
+            return config_error(err, path, key_line(c, CONTROL_SOCKET), "control_socket requires absolute path (2..100 printable non-space bytes)");
+        if (!(e->control_socket = strdup(ctrl)))
+            return config_error(err, path, key_line(c, CONTROL_SOCKET), "out of memory");
+    }
     if (build_upstreams(e, c, false, path, err) || build_upstreams(e, c, true, path, err) ||
         build_listeners(e, c, path, err)) return -1;
+    for (size_t g = 0; g < c->custom_count; g++)
+        if (build_custom_group(e, &c->custom[g], 2 + g, capacity, path, c->last_line, err)) return -1;
     char nft[1025] = "";
     for (config_key k = NFT4; k <= NFT6; k++) if (c->keys[k].count) {
         if (validate_nft(value(c, k), k == NFT6, err)) return config_error(err, path, key_line(c, k), err);
         if (*nft) strcat(nft, " ");
         strcat(nft, value(c, k));
     }
-    if (*nft && !(e->nft = md_nft_new(nft, err))) return config_error(err, path, key_line(c, NFT4), err);
+    if (*nft && !(e->groups[0].nft = md_nft_new(nft, err))) return config_error(err, path, key_line(c, NFT4), err);
     /* Explicit tunnel domains override CN classification, but use a separate
      * address set. Both resources are opt-in and immutable until restart. */
     bool tunnel_domains = c->keys[TUNNEL_FILE].count != 0;
@@ -396,32 +574,41 @@ static int build_config(md_engine *e, const config *c, const char *path, char *e
         }
         if (!(e->tunnel_nft = md_nft_new(nft, err))) return config_error(err, path, c->last_line, err);
     }
+    bool any_nft = e->tunnel_nft != NULL;
+    for (size_t g = 0; g < e->group_count; g++) if (e->groups[g].nft) any_nft = true;
     uint32_t fast;
     if (config_number(c, NFT_FAST, 0, 0, 1, false, &fast, path, err)) return -1;
-    if (fast && !e->nft && !e->tunnel_nft)
+    if (fast && !any_nft)
         return config_error(err, path, key_line(c, NFT_FAST), "nftset_fast requires a target");
-    if (fast && e->nft && md_nft_enable_fast(e->nft, err))
-        return config_error(err, path, key_line(c, NFT_FAST), err);
-    if (fast && e->tunnel_nft && md_nft_enable_fast(e->tunnel_nft, err))
-        return config_error(err, path, key_line(c, NFT_FAST), err);
+    if (fast) {
+        for (size_t g = 0; g < e->group_count; g++)
+            if (e->groups[g].nft && md_nft_enable_fast(e->groups[g].nft, err))
+                return config_error(err, path, key_line(c, NFT_FAST), err);
+        if (e->tunnel_nft && md_nft_enable_fast(e->tunnel_nft, err))
+            return config_error(err, path, key_line(c, NFT_FAST), err);
+    }
     /* 热命中跳过窗口：默认 1000 ms，0 关闭（每次 CN 命中都核对/写入内核）。 */
     uint32_t hit_window;
     if (config_number(c, NFT_HIT_WINDOW, 1000, 0, 10000, false, &hit_window, path, err)) return -1;
-    if (c->keys[NFT_HIT_WINDOW].count && !e->nft && !e->tunnel_nft)
+    if (c->keys[NFT_HIT_WINDOW].count && !any_nft)
         return config_error(err, path, key_line(c, NFT_HIT_WINDOW), "nftset_hit_window_ms requires a target");
-    if (e->nft) md_nft_set_hit_window(e->nft, hit_window);
-    /* Read-only GETSET: warn (never fail) about interval targets lacking auto-merge. */
-    md_nft_audit(e->nft);
+    for (size_t g = 0; g < e->group_count; g++) {
+        if (e->groups[g].nft) {
+            md_nft_set_hit_window(e->groups[g].nft, hit_window);
+            /* Read-only GETSET: warn (never fail) about interval targets lacking auto-merge. */
+            md_nft_audit(e->groups[g].nft);
+        }
+    }
     if (e->tunnel_nft) { md_nft_set_hit_window(e->tunnel_nft, hit_window); md_nft_audit(e->tunnel_nft); }
-    e->cn = md_domain_new();
-    if (!e->cn) return config_error(err, path, key_line(c, CN_FILE), "out of memory");
+    e->groups[0].domains = md_domain_new();
+    if (!e->groups[0].domains) return config_error(err, path, key_line(c, CN_FILE), "out of memory");
     /* check reads actual rule files and compiles PCRE2, but never opens a
      * listener/upstream connection or changes kernel state; the only nft access
      * is the read-only metadata warning above.
      * A named IPv6 scope is resolved against the host interface list. */
     for (size_t i = 0; i < c->keys[CN_FILE].count; i++) {
         const config_value *v = &c->keys[CN_FILE].values[i];
-        if (md_domain_load(e->cn, v->text, err)) return config_error(err, path, v->line, err);
+        if (md_domain_load(e->groups[0].domains, v->text, err)) return config_error(err, path, v->line, err);
     }
     if (build_cache(e, c, capacity, lazy, path, err)) return -1;
     uint32_t stats_interval;
@@ -433,6 +620,8 @@ static int build_config(md_engine *e, const config *c, const char *path, char *e
             return config_error(err, path, key_line(c, STATS_FILE), "stats_file requires absolute .json path (max 1000 bytes)");
         if (!e->check && !(e->stats = md_stats_new(stats_path, stats_interval, e->cache, err)))
             return config_error(err, path, key_line(c, STATS_FILE), err);
+        if (e->stats && md_stats_set_engine(e->stats, e))
+            return config_error(err, path, key_line(c, STATS_FILE), "cannot bind engine groups to stats");
     } else if (c->keys[STATS_INTERVAL].count)
         return config_error(err, path, key_line(c, STATS_INTERVAL), "stats_interval requires stats_file");
     /* Opt-in UDP source-port reuse. Default off keeps M4 per-query new ports.
@@ -450,49 +639,49 @@ static int build_config(md_engine *e, const config *c, const char *path, char *e
 
 /* view 是 response 当前内容的整包校验结果（上游接收或缓存命中时各解析一次）；
  * TTL 规范化只原地改 TTL，view 仍然有效，随后 nft 与缓存写入共用它。 */
-static int finalize(md_engine *e, bool cn, md_packet *response, md_dns_view *view, md_dns_query *qv, uint64_t deadline, char *err) {
+static int finalize(md_engine *e, unsigned group, md_packet *response, md_dns_view *view, md_dns_query *qv, uint64_t deadline, char *err) {
     if (md_now() >= deadline) { qv->stats_error = MD_SE_DEADLINE; return fail(err, "query execution deadline exceeded"); }
     if (response->len && md_dns_normalize_ttl_view(response, view, err)) { qv->stats_error = MD_SE_RESPONSE; return -1; }
     if (response->len) qv->stats_rcode = md_dns_view_rcode(response, view);
     md_trace_mark(MD_T_NFT0);
-    md_nft *target = qv->route == 2 ? e->tunnel_nft : cn ? e->nft : NULL;
+    md_nft *target = qv->route == 2 ? e->tunnel_nft : e->groups[group].nft;
     int rc = target && response->len ? md_nft_apply_view(target, response, view, err) : 0;
     if (rc) qv->stats_error = MD_SE_NFT;
     md_trace_mark(MD_T_NFT1);
     if (!rc && md_now() >= deadline) { qv->stats_error = MD_SE_DEADLINE; rc = fail(err, "query execution deadline exceeded"); }
     return rc;
 }
-/* A forwarding error never crosses from CN to foreign or vice versa. Store
- * otherwise valid answers even if nft finalization fails, as before. */
+/* A forwarding error never crosses between routing groups. Store otherwise
+ * valid answers even if nft finalization fails, as before. */
 /* 按域名覆盖 stale 秒数（首个匹配生效）；-1 使用组默认值。只在写入缓存时匹配。 */
-static bool route_cn(md_engine *e, md_dns_query *qv);
+static unsigned route_group(md_engine *e, size_t entry, md_dns_query *qv);
 static int64_t stale_for(const md_engine *e, const md_dns_query *qv) {
     for (size_t i = 0; i < e->override_count; i++)
         if (md_domain_match(e->overrides[i].domains, qv->q.name)) return e->overrides[i].seconds;
     return -1;
 }
-static int resolve_ex(md_engine *e, bool cn, const md_packet *query, md_dns_query *qv, md_packet *response, uint64_t deadline, bool refresh, char *err);
-static int resolve(md_engine *e, bool cn, const md_packet *query, md_dns_query *qv, md_packet *response, uint64_t deadline, char *err) {
-    return resolve_ex(e, cn, query, qv, response, deadline, false, err);
+static int resolve_ex(md_engine *e, unsigned group, const md_packet *query, md_dns_query *qv, md_packet *response, uint64_t deadline, bool refresh, char *err);
+static int resolve(md_engine *e, unsigned group, const md_packet *query, md_dns_query *qv, md_packet *response, uint64_t deadline, char *err) {
+    return resolve_ex(e, group, query, qv, response, deadline, false, err);
 }
-/* refresh=true：后台刷新/prefetch/预热。CN 答案同样经 finalize 写 nft，
+/* refresh=true：后台刷新/prefetch/预热。需要 nft 的组同样经 finalize 写 nft，
  * 使新地址在客户端使用前进入集合；SERVFAIL 不会覆盖仍有效的正向旧答案。 */
-static int resolve_ex(md_engine *e, bool cn, const md_packet *query, md_dns_query *qv, md_packet *response, uint64_t deadline, bool refresh, char *err) {
+static int resolve_ex(md_engine *e, unsigned group, const md_packet *query, md_dns_query *qv, md_packet *response, uint64_t deadline, bool refresh, char *err) {
     if (md_now() >= deadline) { qv->stats_error = MD_SE_DEADLINE; return fail(err, "query execution deadline exceeded"); }
-    upstream_group *group = &e->upstreams[cn ? 0 : 1];
+    upstream_group *ug = &e->groups[group].upstream;
     md_dns_view *view = md_dns_view_scratch();
     if (!view) { qv->stats_error = MD_SE_MEMORY; return fail(err, "out of memory for DNS view"); }
     md_trace_mark(MD_T_UP_SEND);
-    int rc = md_forward_q(group->items, group->count, group->concurrent, query, qv, response, view, err);
+    int rc = md_forward_q(ug->items, ug->count, ug->concurrent, query, qv, response, view, err);
     if (rc) qv->stats_error = strstr(err, "upstream query timed out after 5 seconds") ? MD_SE_UPSTREAM_TIMEOUT : MD_SE_UPSTREAM;
     md_trace_mark(MD_T_UP_RECV);
     /* md_forward_view 只交出已校验的响应；防御性地在 view 缺失时重新解析。 */
     if (response->len && (!view->valid || view->len != response->len) && md_dns_view_parse(response, view, err)) {
         qv->stats_error = MD_SE_RESPONSE; response->len = 0; return -1;
     }
-    if (!rc) rc = finalize(e, cn, response, view, qv, deadline, err);
+    if (!rc) rc = finalize(e, group, response, view, qv, deadline, err);
     if (response->len && e->cache) {
-        md_cache_put_opts po = { cn ? MD_CACHE_CN : MD_CACHE_FOREIGN, e->override_count ? stale_for(e, qv) : -1, refresh };
+        md_cache_put_opts po = { group, e->override_count ? stale_for(e, qv) : -1, refresh, qv->cache_epoch };
         (void)md_cache_put_ex(e->cache, query, qv, response, view, md_now(), &po);
     }
     return rc;
@@ -505,7 +694,7 @@ static void *refresh_thread(void *opaque) {
     int rc = -1;
     bool accepted = false, ok = false;
     if (response) {
-        rc = resolve_ex(job->engine, job->cn, &job->query, &job->qv, response, md_now() + 5, true, err);
+        rc = resolve_ex(job->engine, job->group, &job->query, &job->qv, response, md_now() + 5, true, err);
         md_dns_view *view = md_dns_view_scratch();
         if (response->len >= 12 && view && view->valid && view->len == response->len) {
             unsigned rcode = md_dns_view_rcode(response, view);
@@ -527,13 +716,13 @@ static void *refresh_thread(void *opaque) {
     md_cache_refresh_finish(job->engine->cache, &job->query, &job->qv, md_now(), accepted);
     /* Count completed jobs after releasing the in-flight marker. Failed keys
      * retain a retry deadline, so completion does not imply immediate retry. */
-    md_cache_count(job->engine->cache, job->cn ? MD_CACHE_CN : MD_CACHE_FOREIGN, ok ? MD_CS_REFRESH_OK : MD_CS_REFRESH_FAIL);
+    md_cache_count(job->engine->cache, job->group, ok ? MD_CS_REFRESH_OK : MD_CS_REFRESH_FAIL);
     pthread_mutex_lock(&job->engine->lock); job->done = true; pthread_mutex_unlock(&job->engine->lock);
     return NULL;
 }
 /* stale 刷新与 prefetch 共用去重占位（同一 key 只有一个在途刷新）；
  * 总线程上限 64，prefetch 另受 cache_prefetch_max 限制。 */
-static void refresh_start(md_engine *e, bool cn, const md_packet *query, const md_dns_query *qv, bool prefetch) {
+static void refresh_start(md_engine *e, unsigned group, const md_packet *query, const md_dns_query *qv, bool prefetch) {
     pthread_mutex_lock(&e->lock);
     refresh_job **link = &e->jobs; size_t active = 0, prefetching = 0;
     while (*link) {
@@ -563,27 +752,27 @@ static void refresh_start(md_engine *e, bool cn, const md_packet *query, const m
     refresh_job *job = calloc(1, sizeof(*job));
     if (!job) {
         md_cache_refresh_finish(e->cache, query, qv, md_now(), false);
-        md_cache_count(e->cache, cn ? MD_CACHE_CN : MD_CACHE_FOREIGN, MD_CS_REFRESH_FAIL);
+        md_cache_count(e->cache, group, MD_CS_REFRESH_FAIL);
         pthread_mutex_unlock(&e->lock); return;
     }
-    job->engine = e; job->query = *query; job->qv = *qv; job->cn = cn; job->prefetch = prefetch; job->next = e->jobs;
+    job->engine = e; job->query = *query; job->qv = *qv; job->group = group; job->prefetch = prefetch; job->next = e->jobs;
     if (md_thread_create(&job->thread, refresh_thread, job)) {
         md_cache_refresh_finish(e->cache, query, qv, md_now(), false);
-        md_cache_count(e->cache, cn ? MD_CACHE_CN : MD_CACHE_FOREIGN, MD_CS_REFRESH_FAIL);
+        md_cache_count(e->cache, group, MD_CS_REFRESH_FAIL);
         free(job);
     }
     else {
         e->jobs = job; md_trace_flag(MD_TF_REFRESH_START);
-        if (prefetch) md_cache_count(e->cache, cn ? MD_CACHE_CN : MD_CACHE_FOREIGN, MD_CS_PREFETCH);
+        if (prefetch) md_cache_count(e->cache, group, MD_CS_PREFETCH);
     }
     pthread_mutex_unlock(&e->lock);
 }
 /* ---- restart warm-up (names only, never addresses) ---- */
 static void print_cache_stats(md_engine *e) {
     md_cache_stats st; md_cache_get_stats(e->cache, &st);
-    static const char *const groups[2] = {"cn", "foreign"};
-    for (unsigned g = 0; g < 2; ++g) {
-        char line[1024]; int used = snprintf(line, sizeof(line), "cache stats %s: entries=%zu bytes=%llu", groups[g], st.entries[g], (unsigned long long)st.bytes[g]);
+    for (size_t g = 0; g < e->group_count; ++g) {
+        char line[1024]; int used = snprintf(line, sizeof(line), "cache stats %s: entries=%zu bytes=%llu epoch=%u",
+            e->groups[g].name, st.entries[g], (unsigned long long)st.bytes[g], st.epoch[g]);
         for (unsigned i = 0; i < MD_CS_COUNT && used > 0 && (size_t)used < sizeof(line); ++i)
             used += snprintf(line + used, sizeof(line) - (size_t)used, " %s=%llu", md_cache_stat_names[i], (unsigned long long)st.v[g][i]);
         fprintf(stderr, "%s\n", line);
@@ -674,12 +863,13 @@ static bool warm_line(md_engine *e, const char *line, md_packet *q, md_packet *r
     if (line[0] == '#' || warm_query(line, q)) return false;
     md_dns_query qv; char err[MD_ERROR_SIZE];
     if (md_dns_query_parse(q, &qv, err)) return false;
-    bool cn = route_cn(e, &qv);
-    if (md_cache_get_ex(e->cache, q, &qv, probe, NULL, md_now(), cn ? 0 : 1, 0, NULL) == 1) return false;
+    unsigned group = route_group(e, 0, &qv);
+    if (e->groups[group].filter_aaaa && qv.q.type == 28 && qv.q.class_ == 1) return false;
+    if (md_cache_get_ex(e->cache, q, &qv, probe, NULL, md_now(), group, 0, NULL) == 1) return false;
     if (maintenance_wait(e, pace)) return true;
     r->len = 0; ++*done;
-    (void)resolve_ex(e, cn, q, &qv, r, md_now() + 5, true, err);
-    md_cache_count(e->cache, cn ? MD_CACHE_CN : MD_CACHE_FOREIGN, MD_CS_WARM);
+    (void)resolve_ex(e, group, q, &qv, r, md_now() + 5, true, err);
+    md_cache_count(e->cache, group, MD_CS_WARM);
     return false;
 }
 /* Sequential, paced startup queries use normal resolution (CN goes through nft).
@@ -780,16 +970,101 @@ int md_engine_start(md_engine *e, char *err) {
 md_stats *md_engine_stats(md_engine *e) { return e ? e->stats : NULL; }
 size_t md_engine_listener_count(const md_engine *e) { return e ? e->listener_count : 0; }
 const md_listener *md_engine_listener(const md_engine *e, size_t i) { return e && i < e->listener_count ? &e->listeners[i] : NULL; }
+size_t md_engine_group_count(const md_engine *e) { return e ? e->group_count : 0; }
+const char *md_engine_group_name(const md_engine *e, size_t group) { return e && group < e->group_count ? e->groups[group].name : NULL; }
+unsigned md_engine_group_workers(const md_engine *e, size_t group) { return e && group < e->group_count ? e->groups[group].workers : 0; }
+const char *md_engine_control_socket(const md_engine *e) { return e ? e->control_socket : NULL; }
+uint32_t md_engine_group_epoch(md_engine *e, size_t group) {
+    if (!e || group >= e->group_count) return 0;
+    if (e->cache) return md_cache_epoch(e->cache, (unsigned)group);
+    pthread_mutex_lock(&e->lock);
+    uint32_t ep = e->group_epoch[group];
+    pthread_mutex_unlock(&e->lock);
+    return ep;
+}
+int md_engine_flush_cache(md_engine *e, const char *target, char *out, size_t out_size) {
+    if (!e || !target || !out || !out_size) return -1;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", target);
+    char *name = trim(buf);
+    if (!*name) { snprintf(out, out_size, "err missing group name\n"); return -1; }
+    if (!strcmp(name, "all") || !strcmp(name, "all-foreign")) {
+        size_t start = !strcmp(name, "all") ? 0 : 1;
+        unsigned flushed = 0;
+        for (size_t g = start; g < e->group_count; g++) {
+            uint32_t ep = e->cache ? md_cache_bump_epoch(e->cache, (unsigned)g) : 0;
+            pthread_mutex_lock(&e->lock);
+            if (!ep) { ep = ++e->group_epoch[g]; if (!ep) ep = ++e->group_epoch[g]; }
+            else e->group_epoch[g] = ep;
+            pthread_mutex_unlock(&e->lock);
+            flushed++;
+        }
+        snprintf(out, out_size, "ok target=%s flushed=%u\n", name, flushed);
+        return 0;
+    }
+    for (size_t g = 0; g < e->group_count; g++) {
+        if (strcmp(e->groups[g].name, name)) continue;
+        uint32_t ep = e->cache ? md_cache_bump_epoch(e->cache, (unsigned)g) : 0;
+        pthread_mutex_lock(&e->lock);
+        if (!ep) { ep = ++e->group_epoch[g]; if (!ep) ep = ++e->group_epoch[g]; }
+        else e->group_epoch[g] = ep;
+        pthread_mutex_unlock(&e->lock);
+        snprintf(out, out_size, "ok group=%s epoch=%u\n", name, ep);
+        return 0;
+    }
+    snprintf(out, out_size, "err unknown group: %s\n", name);
+    return -1;
+}
+int md_control_read_socket_path(const char *config_path, char *out, size_t out_size, char *err) {
+    if (!config_path || !out || !out_size) return fail(err, "invalid control socket lookup arguments");
+    config c = {0};
+    int rc = config_read(&c, config_path, err);
+    if (!rc) {
+        const char *ctrl = value(&c, CONTROL_SOCKET);
+        if (!*ctrl) rc = fail(err, "%s: control_socket is not configured", config_path);
+        else if (!valid_control_socket(ctrl) || strlen(ctrl) >= out_size) rc = fail(err, "%s: invalid control_socket path", config_path);
+        else snprintf(out, out_size, "%s", ctrl);
+    }
+    config_free(&c);
+    return rc;
+}
 const md_server_limits *md_engine_server_limits(const md_engine *e) { return e ? &e->limits : NULL; }
-/* 只有国外组的新鲜缓存命中在事件循环直接回复：它不写 nft、不触发刷新，
- * finalize 只做 TTL 规范化，与 worker 路径结果相同。CN 命中仍须经 nft，
- * stale 命中须启动刷新，二者都进入不访问上游的缓存 lane；其余按上游组分 lane，
- * 一个上游组卡住不会占满另一组或缓存命中的 worker 与排队配额。 */
-/* 分流备忘：同一请求在 dispatch 与 worker 中只做一次域名匹配。 */
-static bool route_cn(md_engine *e, md_dns_query *qv) {
-    if (qv->route < 0) qv->route = e->tunnel && md_domain_match(e->tunnel, qv->q.name) ? 2 :
-        md_domain_match(e->cn, qv->q.name) ? 1 : 0;
-    return qv->route == 1;
+static bool valid_entry(const md_engine *e, size_t entry) {
+    return entry == 0 || (entry >= 2 && entry < e->group_count);
+}
+/* 路由优先级：专属 listener 绑定 -> 自定义专线组 (2..G-1) -> 兼容 tunnel_domain_file ->
+ * CN 组 (0) -> 默认海外组 (1)。结果备忘于 qv->route/cache_group/cache_epoch。 */
+static unsigned route_group(md_engine *e, size_t entry, md_dns_query *qv) {
+    if (qv->route < 0) {
+        unsigned g;
+        if (entry >= 2 && entry < e->group_count) {
+            g = (unsigned)entry;
+            qv->route = (signed char)(g + 1);
+        } else {
+            g = 1;
+            bool matched = false;
+            for (size_t i = 2; i < e->group_count; i++) {
+                if (e->groups[i].domains && md_domain_match(e->groups[i].domains, qv->q.name)) {
+                    g = (unsigned)i; qv->route = (signed char)(g + 1); matched = true; break;
+                }
+            }
+            if (!matched) {
+                if (e->tunnel && md_domain_match(e->tunnel, qv->q.name)) { g = 1; qv->route = 2; }
+                else if (md_domain_match(e->groups[0].domains, qv->q.name)) { g = 0; qv->route = 1; }
+                else { g = 1; qv->route = 0; }
+            }
+        }
+        qv->cache_group = (unsigned char)g;
+        qv->cache_epoch = e->cache ? md_cache_epoch(e->cache, g) : e->group_epoch[g];
+    }
+    return qv->cache_group;
+}
+static bool filter_aaaa_reply(const md_engine *e, unsigned group, const md_packet *q, md_dns_query *qv, md_packet *r) {
+    if (!e->groups[group].filter_aaaa || qv->q.type != 28 || qv->q.class_ != 1) return false;
+    if (md_dns_error_q(q, qv, r, 0)) return false;
+    qv->stats_rcode = 0; qv->stats_error = 0; qv->stats_cache = 0; qv->aaaa_filtered = true;
+    md_trace_flag(MD_TF_HIT_FRESH);
+    return true;
 }
 unsigned md_engine_dispatch(md_engine *e, size_t entry, const md_packet *q, md_packet *r) {
     md_dns_query qv = { .valid = false };
@@ -798,27 +1073,30 @@ unsigned md_engine_dispatch(md_engine *e, size_t entry, const md_packet *q, md_p
 unsigned md_engine_dispatch_q(md_engine *e, size_t entry, const md_packet *q, md_dns_query *qv, md_packet *r) {
     if (r) r->len = 0;
     /* Invalid input fails fast in md_engine_query without upstream I/O. */
-    if (!e || !q || !r || !qv || entry || e->check) return MD_LANE_CACHED;
+    if (!e || !q || !r || !qv || !valid_entry(e, entry) || e->check) return MD_LANE_CACHED;
     char err[MD_ERROR_SIZE];
     if (!md_dns_query_ok(q, qv) && md_dns_query_parse(q, qv, err)) return MD_LANE_CACHED;
-    bool cn = route_cn(e, qv);
-    /* 只有国外新鲜命中在此回复：才需要解析（一次，finalize 复用）；
-     * CN 命中仅探测状态，由 worker 的 md_engine_query 解析唯一一次。 */
-    bool writes_nft = cn || qv->route == 2;
+    unsigned group = route_group(e, entry, qv);
+    if (filter_aaaa_reply(e, group, q, qv, r)) return MD_LANE_REPLY;
+    /* 只有无需写 nft 的新鲜命中在此回复；需要写 nft 的组仅探测状态，
+     * 由 worker 的 md_engine_query 解析唯一一次。 */
+    bool writes_nft = qv->route == 2 || e->groups[group].nft != NULL;
     md_dns_view *view = writes_nft ? NULL : md_dns_view_scratch();
     if (!writes_nft && !view) return MD_LANE_CACHED;
     /* 每个请求在此计数一次（命中/未命中原因）并认领 prefetch，结果记入
-     * qv->cache_memo，worker 不重复计数。需要 prefetch 的国外新鲜命中转入
+     * qv->cache_memo，worker 不重复计数。需要 prefetch 的新鲜命中转入
      * 缓存 lane，由 worker 启动后台刷新，事件循环不创建线程。 */
     md_cache_hit info;
-    int hit = md_cache_get_ex(e->cache, q, qv, r, view, md_now(), cn ? MD_CACHE_CN : MD_CACHE_FOREIGN,
+    int hit = md_cache_get_ex(e->cache, q, qv, r, view, md_now(), group,
                               MD_CACHE_COUNT | MD_CACHE_CLAIM, &info);
     qv->stats_cache = e->cache ? (hit == 2 ? 3 : hit == 1 ? 2 : 1) : 0;
     if (e->cache) qv->cache_memo = info.prefetch_due ? 1 : 0;
-    if (hit == 1 && !writes_nft && !info.prefetch_due && !finalize(e, false, r, view, qv, md_now() + 5, err)) { md_trace_flag(MD_TF_HIT_FRESH); return MD_LANE_REPLY; }
+    if (hit == 1 && !writes_nft && !info.prefetch_due && !finalize(e, group, r, view, qv, md_now() + 5, err)) {
+        md_trace_flag(MD_TF_HIT_FRESH); return MD_LANE_REPLY;
+    }
     r->len = 0;
     if (hit) return MD_LANE_CACHED;
-    return cn ? MD_LANE_CN : MD_LANE_FOREIGN;
+    return 1u + group;
 }
 bool md_engine_cached_query(md_engine *e, size_t entry, const md_packet *q, md_packet *r) {
     return md_engine_dispatch(e, entry, q, r) == MD_LANE_REPLY;
@@ -832,24 +1110,25 @@ int md_engine_query_q(md_engine *e, size_t entry, const md_packet *q, md_dns_que
     if (!err) err = scratch_error;
     if (!r) return fail(err, "response is required");
     r->len = 0;
-    if (!e || !q || !qv || entry) return fail(err, "invalid fixed splitter entry/query");
+    if (!e || !q || !qv || !valid_entry(e, entry)) return fail(err, "invalid fixed splitter entry/query");
     if (e->check) return fail(err, "checked configuration cannot execute queries");
     uint64_t deadline = md_now() + 5;
     if (!md_dns_query_ok(q, qv) && md_dns_query_parse(q, qv, err)) return -1;
-    bool cn = route_cn(e, qv);
+    unsigned group = route_group(e, entry, qv);
+    if (filter_aaaa_reply(e, group, q, qv, r)) return 0;
     md_dns_view *view = md_dns_view_scratch();
     if (!view) { qv->stats_error = MD_SE_MEMORY; return fail(err, "out of memory for DNS view"); }
     qv->stats_error = 0;
     md_trace_mark(MD_T_ENGINE0);
     md_cache_hit info; bool counted = qv->cache_memo >= 0;
-    int hit = md_cache_get_ex(e->cache, q, qv, r, view, md_now(), cn ? MD_CACHE_CN : MD_CACHE_FOREIGN,
+    int hit = md_cache_get_ex(e->cache, q, qv, r, view, md_now(), group,
                               counted ? 0u : MD_CACHE_COUNT | MD_CACHE_CLAIM, &info);
     qv->stats_cache = e->cache ? (hit == 2 ? 3 : hit == 1 ? 2 : 1) : 0;
     bool prefetch = counted ? qv->cache_memo == 1 : info.prefetch_due;
     qv->cache_memo = 0; /* a re-run with the same qv must not prefetch again */
-    if (hit == 2) { md_trace_flag(MD_TF_HIT_STALE); refresh_start(e, cn, q, qv, false); }
-    else if (hit) { md_trace_flag(MD_TF_HIT_FRESH); if (prefetch) refresh_start(e, cn, q, qv, true); }
-    int rc = hit ? finalize(e, cn, r, view, qv, deadline, err) : resolve(e, cn, q, qv, r, deadline, err);
+    if (hit == 2) { md_trace_flag(MD_TF_HIT_STALE); refresh_start(e, group, q, qv, false); }
+    else if (hit) { md_trace_flag(MD_TF_HIT_FRESH); if (prefetch) refresh_start(e, group, q, qv, true); }
+    int rc = hit ? finalize(e, group, r, view, qv, deadline, err) : resolve(e, group, q, qv, r, deadline, err);
     md_trace_mark(MD_T_ENGINE1);
     if (hit) return rc;
     if (!rc && !r->len) return fail(err, "upstream completed without a response");
@@ -873,14 +1152,19 @@ void md_engine_free(md_engine *e) {
     md_stats_free(e->stats);
     md_trace_close();
     /* 契约测试/诊断：DIVERSION_NFT_STATS=1 时退出前打印 nft 写入计数（默认不打印）。 */
-    if (e->nft && getenv("DIVERSION_NFT_STATS")) {
+    if (e->groups[0].nft && getenv("DIVERSION_NFT_STATS")) {
         md_nft_stats st; md_nft_get_stats(&st);
         fprintf(stderr, "nftset stats: applies=%llu skipped=%llu transactions=%llu\n",
                 (unsigned long long)st.applies, (unsigned long long)st.skipped, (unsigned long long)st.transactions);
     }
     for (size_t i = 0; i < e->override_count; i++) md_domain_free(e->overrides[i].domains);
-    free(e->keep); free(e->warm_file); if (e->wake_ok) pthread_cond_destroy(&e->wake);
-    md_domain_free(e->cn); md_domain_free(e->tunnel); md_cache_free(e->cache); md_nft_free(e->nft); md_nft_free(e->tunnel_nft);
-    free(e->upstreams[0].items); free(e->upstreams[1].items); free(e->listeners);
+    free(e->keep); free(e->warm_file); free(e->control_socket); if (e->wake_ok) pthread_cond_destroy(&e->wake);
+    for (size_t g = 0; g < MD_MAX_GROUPS; g++) {
+        md_domain_free(e->groups[g].domains);
+        md_nft_free(e->groups[g].nft);
+        free(e->groups[g].upstream.items);
+    }
+    md_domain_free(e->tunnel); md_cache_free(e->cache); md_nft_free(e->tunnel_nft);
+    free(e->listeners);
     pthread_mutex_destroy(&e->lock); free(e);
 }

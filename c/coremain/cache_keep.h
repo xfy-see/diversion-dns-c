@@ -48,7 +48,7 @@ static int keep_load(md_engine *e, const char *path, char *err) {
             rc = fail(err, "cache keep: invalid DNS name at row %zu", rows); break;
         }
         /* Never override classification or send a CN name to foreign DNS. */
-        if (md_domain_match(e->cn, qv.q.name)) { skipped++; continue; }
+        if (route_group(e, 0, &qv) == MD_CACHE_CN) { skipped++; continue; }
         bool duplicate = false;
         for (size_t i = 0; i < e->keep_count; i++)
             if (!strcmp(normalized, e->keep[i].line)) { duplicate = true; break; }
@@ -88,6 +88,8 @@ static void keep_tick(md_engine *e, md_packet *q, md_packet *r) {
         if (now_ns < entry->next_ns) continue;
         md_dns_query qv; char err[MD_ERROR_SIZE] = {0};
         if (warm_query(entry->line, q) || md_dns_query_parse(q, &qv, err)) continue; /* load-validated */
+        unsigned group = route_group(e, 0, &qv);
+        if (group == MD_CACHE_CN) continue;
         md_cache_lifetime life;
         uint64_t now = md_now();
         if (!entry->failures && md_cache_peek(e->cache, q, &qv, &life)) {
@@ -98,12 +100,12 @@ static void keep_tick(md_engine *e, md_packet *q, md_packet *r) {
          * misses retain their existing behavior (no foreground queue added). */
         if (!md_cache_refresh_begin_at(e->cache, q, &qv, now)) {
             entry->next_ns = now_ns + UINT64_C(1000000000);
-            md_cache_count(e->cache, MD_CACHE_FOREIGN, MD_CS_KEEP_DEFER); continue;
+            md_cache_count(e->cache, group, MD_CS_KEEP_DEFER); continue;
         }
         e->keep_cursor = (i + 1) % e->keep_count;
-        md_cache_count(e->cache, MD_CACHE_FOREIGN, MD_CS_KEEP_QUERY);
+        md_cache_count(e->cache, group, MD_CS_KEEP_QUERY);
         r->len = 0;
-        int rc = resolve_ex(e, false, q, &qv, r, now + 5, true, err);
+        int rc = resolve_ex(e, group, q, &qv, r, now + 5, true, err);
         md_dns_view *view = md_dns_view_scratch();
         bool accepted = r->len >= 12 && view && view->valid && view->len == r->len &&
             !view->signed_ && !(md_read16(r->data + 2) & 0x0200) &&
@@ -112,7 +114,7 @@ static void keep_tick(md_engine *e, md_packet *q, md_packet *r) {
         bool ok = !rc && accepted;
         now = md_now(); now_ns = md_now_ns();
         md_cache_refresh_finish(e->cache, q, &qv, now, accepted);
-        md_cache_count(e->cache, MD_CACHE_FOREIGN, ok ? MD_CS_KEEP_OK : MD_CS_KEEP_FAIL);
+        md_cache_count(e->cache, group, ok ? MD_CS_KEEP_OK : MD_CS_KEEP_FAIL);
         if (ok) {
             entry->failures = 0;
             /* TTL=0/uncacheable/empty negative: retry at most every 30 s. */

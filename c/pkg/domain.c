@@ -2,6 +2,9 @@
 /* 域名规则在加载时建立索引，查询时只读；调用方应在发布规则集前完成加载。
  * full 和 domain 使用哈希表，keyword 和 regexp 使用链表；domain 查询按
  * 标签边界枚举后缀，不需要逐条扫描大型域名列表。 */
+#ifndef MD_DOMAIN_KEYWORD
+#define MD_DOMAIN_KEYWORD 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include "mosdns.h"
@@ -10,6 +13,7 @@
 #include <regex.h>
 #else
 #include <pcre2.h>
+#include <pthread.h>
 #endif
 #include <errno.h>
 #include <stdio.h>
@@ -36,7 +40,9 @@ typedef struct domain_regex {
 } domain_regex;
 struct md_domain {
     domain_table full, suffix;
+#if MD_DOMAIN_KEYWORD
     domain_entry *keywords;
+#endif
     domain_regex *regexes;
     bool root;
 #ifdef MD_REGEX_POSIX
@@ -44,6 +50,44 @@ struct md_domain {
     size_t regex_count;
 #endif
 };
+
+#ifndef MD_REGEX_POSIX
+typedef struct {
+    pcre2_match_data *data;
+    pcre2_match_context *ctx;
+} pcre2_scratch;
+
+static pthread_key_t pcre2_key;
+static pthread_once_t pcre2_once = PTHREAD_ONCE_INIT;
+static bool pcre2_key_ok;
+
+static void pcre2_scratch_free(void *ptr) {
+    pcre2_scratch *s = ptr;
+    if (!s) return;
+    pcre2_match_data_free(s->data);
+    pcre2_match_context_free(s->ctx);
+    free(s);
+}
+static void pcre2_key_init(void) {
+    pcre2_key_ok = pthread_key_create(&pcre2_key, pcre2_scratch_free) == 0;
+}
+static pcre2_scratch *pcre2_scratch_get(void) {
+    pthread_once(&pcre2_once, pcre2_key_init);
+    if (!pcre2_key_ok) return NULL;
+    pcre2_scratch *s = pthread_getspecific(pcre2_key);
+    if (s) return s;
+    s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->data = pcre2_match_data_create(1, NULL);
+    s->ctx = pcre2_match_context_create(NULL);
+    if (!s->data || !s->ctx) { pcre2_scratch_free(s); return NULL; }
+    /* Bound backtracking for user-provided PCRE2 expressions. */
+    pcre2_set_match_limit(s->ctx, 100000);
+    pcre2_set_depth_limit(s->ctx, 1000);
+    if (pthread_setspecific(pcre2_key, s)) { pcre2_scratch_free(s); return NULL; }
+    return s;
+}
+#endif
 
 static uint64_t hash_text(const char *s) {
     uint64_t h = UINT64_C(14695981039346656037);
@@ -185,11 +229,17 @@ int md_domain_add(md_domain *d, const char *rule, char *err) {
         }
     } else if (type == FULL) rc = table_add(&d->full, s);
     else {
+#if MD_DOMAIN_KEYWORD
         for (domain_entry *e = d->keywords; e; e = e->next)
             if (!strcmp(e->text, s)) { free(s); return 0; }
         domain_entry *e = malloc(sizeof(*e) + strlen(s) + 1);
         if (!e) rc = -1;
         else { strcpy(e->text, s); e->next = d->keywords; d->keywords = e; }
+#else
+        free(s);
+        snprintf(err, MD_ERROR_SIZE, "keyword domain matcher is disabled in this build");
+        return -1;
+#endif
     }
     free(s);
     if (!rc) return 0;
@@ -223,9 +273,10 @@ int md_domain_load(md_domain *d, const char *path, char *err) {
     free(line); fclose(f); return rc;
 }
 
-/* 常见 DNS 名称使用栈上副本；每次匹配的 PCRE2 上下文独立分配，
- * 因此已冻结的规则集可供多个工作线程读取。名称副本分配失败时未命中，
- * 正则执行失败时继续尝试其他规则；共享规则和调用方名称均不被修改。 */
+/* 常见 DNS 名称使用栈上副本；PCRE2 匹配上下文按线程复用，
+ * 已冻结的规则集可供多个工作线程只读并发访问。查找顺序为
+ * full -> suffix -> keyword -> regexp（纯布尔或，保持语义等价）：
+ * 先走 O(标签数) 的哈希表，让绝大多数 suffix 命中跳过正则引擎。 */
 bool md_domain_match(const md_domain *d, const char *name) {
     if (!d || !name) return false;
     char local[256], *s = local; size_t n = strlen(name);
@@ -233,9 +284,28 @@ bool md_domain_match(const md_domain *d, const char *name) {
     memcpy(s, name, n + 1); normalize(s, 1);
     bool result = table_has(&d->full, s);
     if (!result) {
+        size_t len = strlen(s);
+        bool extra_dot = len && s[len - 1] == '.';
+        if (extra_dot) s[--len] = '\0';
+        result = d->root;
+        /* 从最右标签向左扩展；每个查表字符串都始于标签边界，
+         * domain:example.com 会命中子域名，但不会命中 badexample.com。 */
+        size_t end = len;
+        while (!result && end) {
+            size_t start = end;
+            while (start && s[start - 1] != '.') --start;
+            result = table_has(&d->suffix, s + start);
+            if (!start) break;
+            end = start - 1;
+        }
+        if (!result && extra_dot) s[len] = '.';
+    }
+#if MD_DOMAIN_KEYWORD
+    if (!result) {
         for (domain_entry *k = d->keywords; k; k = k->next)
             if (strstr(s, k->text)) { result = true; break; }
     }
+#endif
     if (!result && d->regexes) {
 #ifdef MD_REGEX_POSIX
         /* The boolean API explicitly treats out-of-contract regex subjects as
@@ -249,33 +319,22 @@ bool md_domain_match(const md_domain *d, const char *name) {
             }
         }
 #else
-        pcre2_match_data *data = pcre2_match_data_create(1, NULL);
-        pcre2_match_context *ctx = pcre2_match_context_create(NULL);
+        pcre2_scratch *scratch = pcre2_scratch_get();
+        pcre2_match_data *data = scratch ? scratch->data : pcre2_match_data_create(1, NULL);
+        pcre2_match_context *ctx = scratch ? scratch->ctx : pcre2_match_context_create(NULL);
         if (data && ctx) {
-            /* Bound backtracking for user-provided PCRE2 expressions. */
-            pcre2_set_match_limit(ctx, 100000);
-            pcre2_set_depth_limit(ctx, 1000);
+            if (!scratch) {
+                pcre2_set_match_limit(ctx, 100000);
+                pcre2_set_depth_limit(ctx, 1000);
+            }
+            size_t slen = strlen(s);
             /* 本模块只需要是否命中；返回 0 也代表匹配成功，只是捕获
              * 槽位不足，不能把它误判成未命中。 */
             for (domain_regex *r = d->regexes; r; r = r->next)
-                if (pcre2_match(r->code, (PCRE2_SPTR)s, strlen(s), 0, 0, data, ctx) >= 0) { result = true; break; }
+                if (pcre2_match(r->code, (PCRE2_SPTR)s, slen, 0, 0, data, ctx) >= 0) { result = true; break; }
         }
-        pcre2_match_data_free(data); pcre2_match_context_free(ctx);
+        if (!scratch) { pcre2_match_data_free(data); pcre2_match_context_free(ctx); }
 #endif
-    }
-    if (!result) {
-        normalize(s, 1);
-        result = d->root;
-        /* 从最右标签向左扩展；每个查表字符串都始于标签边界，
-         * domain:example.com 会命中子域名，但不会命中 badexample.com。 */
-        size_t end = strlen(s);
-        while (!result && end) {
-            size_t start = end;
-            while (start && s[start - 1] != '.') --start;
-            result = table_has(&d->suffix, s + start);
-            if (!start) break;
-            end = start - 1;
-        }
     }
     if (s != local) free(s);
     return result;
@@ -284,8 +343,10 @@ bool md_domain_match(const md_domain *d, const char *name) {
 void md_domain_free(md_domain *d) {
     if (!d) return;
     table_free(&d->full); table_free(&d->suffix);
+#if MD_DOMAIN_KEYWORD
     domain_entry *k = d->keywords;
     while (k) { domain_entry *next = k->next; free(k); k = next; }
+#endif
     domain_regex *r = d->regexes;
     while (r) {
         domain_regex *next = r->next;

@@ -37,6 +37,8 @@ typedef struct {
 } top_entry;
 typedef struct {
     metric total, split[2][3][2];
+    metric group_metrics[MD_MAX_GROUPS];
+    uint64_t aaaa_filtered[MD_MAX_GROUPS];
     uint64_t received, inflight, peak_inflight, event[MD_SV_COUNT];
     uint64_t top_replacements;
     top_entry top[TOP_CAP];
@@ -50,6 +52,7 @@ struct md_stats {
     char *path;
     unsigned interval;
     md_cache *cache;
+    md_engine *engine;
     pthread_mutex_t lock;
     pthread_cond_t wake;
     pthread_t thread;
@@ -205,8 +208,12 @@ void md_stats_done(md_stats * s, const md_dns_query * v, bool tcp, uint64_t star
         s->c.inflight--;
     add_metric(&s->c.total, v, delivered, tc, error, rt, queue, service);
     add_metric(&s->interval_data, v, delivered, tc, error, rt, queue, service);
-    if (v->route >= 0)
+    if (v->route >= 0) {
         add_metric(&s->c.split[v->route == 1 ? 0 : 1][v->q.type == 1 ? 0 : v->q.type == 28 ? 1 : 2][tcp], v, delivered, tc, error, rt, queue, service);
+        unsigned g = v->cache_group < MD_MAX_GROUPS ? v->cache_group : MD_CACHE_FOREIGN;
+        add_metric(&s->c.group_metrics[g], v, delivered, tc, error, rt, queue, service);
+        if (v->aaaa_filtered) s->c.aaaa_filtered[g]++;
+    }
     top_add(&s->c, v->q.name);
     pthread_mutex_unlock(&s->lock);
 }
@@ -407,13 +414,45 @@ static int snapshot(md_stats * s, bool final)
     fputc('}', f);
     md_cache_stats cache;
     md_cache_get_stats(s->cache, &cache);
+    size_t group_count = s->engine ? md_engine_group_count(s->engine) : 2;
+    if (group_count < 2 || group_count > MD_MAX_GROUPS) group_count = 2;
     fputs(",\"cache_engine\":{", f);
-    for (unsigned g = 0; g < 2; g++) {
-        fprintf(f, "%s\"%s\":{\"entries\":%zu,\"bytes\":%llu", g ? "," : "", g ? "foreign" : "cn", cache.entries[g], (unsigned long long)cache.bytes[g]);
+    for (unsigned side = 0; side < 2; side++) {
+        size_t entries = 0; uint64_t bytes = 0, vals[MD_CS_COUNT] = {0};
+        for (size_t g = side ? 1 : 0; g < (side ? MD_MAX_GROUPS : 1); g++) {
+            entries += cache.entries[g];
+            bytes += cache.bytes[g];
+            for (unsigned i = 0; i < MD_CS_COUNT; i++) vals[i] += cache.v[g][i];
+        }
+        fprintf(f, "%s\"%s\":{\"entries\":%zu,\"bytes\":%llu", side ? "," : "", side ? "foreign" : "cn", entries, (unsigned long long)bytes);
+        for (unsigned i = 0; i < MD_CS_COUNT; i++)
+            fprintf(f, ",\"%s\":%llu", md_cache_stat_names[i], (unsigned long long)vals[i]);
+        fputc('}', f);
+    } fputc('}', f);
+    fputs(",\"groups\":[", f);
+    for (size_t g = 0; g < group_count; g++) {
+        const char *gname = s->engine ? md_engine_group_name(s->engine, g) : (g ? "foreign" : "cn");
+        if (!gname) gname = g ? "foreign" : "cn";
+        uint32_t epoch = s->engine ? md_engine_group_epoch(s->engine, g) : cache.epoch[g];
+        fprintf(f, "%s{\"name\":", g ? "," : "");
+        json_string(f, gname);
+        fprintf(f, ",\"epoch\":%u,\"aaaa_filtered\":%llu,\"metrics\":", epoch, (unsigned long long)c->aaaa_filtered[g]);
+        print_metric(f, &c->group_metrics[g]);
+        fputc('}', f);
+    }
+    fputs("],\"cache_groups\":{", f);
+    for (size_t g = 0; g < group_count; g++) {
+        const char *gname = s->engine ? md_engine_group_name(s->engine, g) : (g ? "foreign" : "cn");
+        if (!gname) gname = g ? "foreign" : "cn";
+        if (g) fputc(',', f);
+        json_string(f, gname);
+        uint32_t epoch = s->engine ? md_engine_group_epoch(s->engine, g) : cache.epoch[g];
+        fprintf(f, ":{\"entries\":%zu,\"bytes\":%llu,\"epoch\":%u", cache.entries[g], (unsigned long long)cache.bytes[g], epoch);
         for (unsigned i = 0; i < MD_CS_COUNT; i++)
             fprintf(f, ",\"%s\":%llu", md_cache_stat_names[i], (unsigned long long)cache.v[g][i]);
         fputc('}', f);
-    } fputc('}', f);
+    }
+    fputc('}', f);
     md_nft_stats nft;
     md_nft_get_stats(&nft);
     fprintf(f, ",\"nft\":{\"applies\":%llu,\"skipped\":%llu,\"transactions\":%llu}", (unsigned long long)nft.applies, (unsigned long long)nft.skipped, (unsigned long long)nft.transactions);
@@ -494,6 +533,13 @@ md_stats *md_stats_new(const char *path, unsigned interval, md_cache * cache, ch
         return NULL;
     }
     return s;
+}
+int md_stats_set_engine(md_stats * s, md_engine * e)
+{
+    if (!s || s->started)
+        return -1;
+    s->engine = e;
+    return 0;
 }
 int md_stats_start(md_stats * s, char *err)
 {

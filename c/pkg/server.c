@@ -16,7 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <limits.h>
@@ -510,9 +512,106 @@ static void udp_read(pool *p, int fd, size_t entry) {
         }
     }
 }
+static int open_control_socket(const char *path, bool *bound, char *err) {
+    *bound = false;
+    if (!path || !*path) return -1;
+    struct stat st;
+    if (!lstat(path, &st)) {
+        if (!S_ISSOCK(st.st_mode)) {
+            snprintf(err, MD_ERROR_SIZE, "control_socket path exists and is not a socket");
+            return -2;
+        }
+        if (unlink(path)) {
+            snprintf(err, MD_ERROR_SIZE, "unlink stale control_socket: %s", strerror(errno));
+            return -2;
+        }
+    } else if (errno != ENOENT) {
+        snprintf(err, MD_ERROR_SIZE, "stat control_socket: %s", strerror(errno));
+        return -2;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        snprintf(err, MD_ERROR_SIZE, "control_socket path too long");
+        return -2;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        snprintf(err, MD_ERROR_SIZE, "control_socket: %s", strerror(errno));
+        return -2;
+    }
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, path);
+    mode_t old_umask = umask(0077);
+    int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int bind_err = errno;
+    umask(old_umask);
+    if (rc) {
+        close(fd);
+        snprintf(err, MD_ERROR_SIZE, "bind control_socket: %s", strerror(bind_err));
+        return -2;
+    }
+    *bound = true;
+    if (chmod(path, 0600) || nonblock(fd) || listen(fd, 8)) {
+        snprintf(err, MD_ERROR_SIZE, "setup control_socket: %s", strerror(errno));
+        close(fd);
+        return -2;
+    }
+    return fd;
+}
+static void serve_control(md_engine *e, int ctrl_fd) {
+    for (unsigned k = 0; k < 8; k++) {
+        int cfd = accept(ctrl_fd, NULL, NULL);
+        if (cfd < 0) break;
+        if (nonblock(cfd)) { close(cfd); continue; }
+        char req[128], reply[256];
+        size_t used = 0;
+        uint64_t deadline = md_now_ms() + 50;
+        while (used + 1 < sizeof(req)) {
+            uint64_t now = md_now_ms();
+            if (now >= deadline) break;
+            struct pollfd pfd = {cfd, POLLIN, 0};
+            int pr = poll(&pfd, 1, (int)(deadline - now));
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) break;
+            ssize_t n = recv(cfd, req + used, sizeof(req) - 1 - used, 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            if (n <= 0) break;
+            used += (size_t)n;
+            if (memchr(req, '\n', used)) break;
+        }
+        req[used] = 0;
+        char *nl = strpbrk(req, "\r\n");
+        if (nl) *nl = 0;
+        if (!strcmp(req, "ping")) {
+            snprintf(reply, sizeof(reply), "ok pong\n");
+        } else if (!strncmp(req, "flush ", 6)) {
+            (void)md_engine_flush_cache(e, req + 6, reply, sizeof(reply));
+        } else {
+            snprintf(reply, sizeof(reply), "err unsupported command\n");
+        }
+        size_t rlen = strlen(reply), sent = 0;
+        while (sent < rlen) {
+            ssize_t n = send(cfd, reply + sent, rlen - sent,
+#ifdef MSG_NOSIGNAL
+                MSG_NOSIGNAL
+#else
+                0
+#endif
+            );
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            sent += (size_t)n;
+        }
+        close(cfd);
+    }
+}
 /* 启动时记录实际 UDP 接收缓冲值；操作系统可能夹紧请求值，日志保留这个差异。 */
 int md_server_run(md_engine *e, unsigned workers, char *err) {
     size_t count = md_engine_listener_count(e);
+    size_t group_count = md_engine_group_count(e);
+    if (!group_count || group_count > MD_MAX_GROUPS) group_count = 2;
+    size_t active_lanes = 1 + group_count;
     if (!count || count > 64 || workers < 1 || workers > 64) {
         snprintf(err, MD_ERROR_SIZE, "requires 1..64 listeners and 1..64 workers"); return -1;
     }
@@ -523,8 +622,20 @@ int md_server_run(md_engine *e, unsigned workers, char *err) {
     const tcp_limits tl = {limits->tcp_read_timeout * 1000ull, limits->tcp_write_timeout * 1000ull,
                            limits->tcp_max_connections ? limits->tcp_max_connections : 1,
                            limits->tcp_max_connections_per_ip ? limits->tcp_max_connections_per_ip : 1};
-    const unsigned max_connections = tl.max_connections, max_polled = 65 + max_connections;
-    unsigned total = workers * MD_LANE_COUNT;
+    const unsigned max_connections = tl.max_connections, max_polled = 66 + max_connections;
+    unsigned lane_workers[MD_LANE_COUNT] = {0};
+    unsigned total = 0;
+    for (size_t l = 0; l < active_lanes; l++) {
+        if (l < 3) lane_workers[l] = workers;
+        else {
+            unsigned gw = md_engine_group_workers(e, l - 1);
+            lane_workers[l] = gw ? gw : (workers < 2 ? workers : 2);
+        }
+        total += lane_workers[l];
+    }
+    const char *ctrl_path = md_engine_control_socket(e);
+    int ctrl_fd = -1;
+    bool ctrl_bound = false;
     int result = -1, *fds = calloc(count, sizeof(*fds));
     connection *cs = calloc(max_connections, sizeof(*cs));
     pthread_t *threads = calloc(total, sizeof(*threads));
@@ -574,10 +685,17 @@ int md_server_run(md_engine *e, unsigned workers, char *err) {
             snprintf(err, MD_ERROR_SIZE, "listen %s: %s", l->listen, strerror(errno)); goto cleanup;
         }
     }
-    for (; started < total; started++) {
-        roles[started] = (worker){&p, started % MD_LANE_COUNT};
-        int rc = md_thread_create(&threads[started], work, &roles[started]);
-        if (rc) { snprintf(err, MD_ERROR_SIZE, "worker: %s", strerror(rc)); goto cleanup; }
+    if (ctrl_path && *ctrl_path) {
+        ctrl_fd = open_control_socket(ctrl_path, &ctrl_bound, err);
+        if (ctrl_fd < -1) goto cleanup;
+    }
+    for (size_t l = 0; l < active_lanes; l++) {
+        for (unsigned k = 0; k < lane_workers[l]; k++) {
+            roles[started] = (worker){&p, (unsigned)l};
+            int rc = md_thread_create(&threads[started], work, &roles[started]);
+            if (rc) { snprintf(err, MD_ERROR_SIZE, "worker: %s", strerror(rc)); goto cleanup; }
+            started++;
+        }
     }
     if (md_engine_start(e, err)) goto cleanup;
     struct sigaction handler, old_int, old_term;
@@ -598,10 +716,14 @@ int md_server_run(md_engine *e, unsigned workers, char *err) {
                     l->listen, UDP_RECEIVE_BUFFER_BYTES, udp_rcvbuf[i], clamped);
         }
     }
+    if (ctrl_fd >= 0) fprintf(stderr, "control socket listening on %s\n", ctrl_path);
     while (!stop_requested) {
         size_t n = 0;
         pf[n] = (struct pollfd){p.wake[0], POLLIN, 0}; slots[n++] = -2;
         for (size_t i = 0; i < count; i++) { pf[n] = (struct pollfd){fds[i], POLLIN, 0}; slots[n++] = -1; }
+        size_t ctrl_index = 0;
+        if (ctrl_fd >= 0) { ctrl_index = n; pf[n] = (struct pollfd){ctrl_fd, POLLIN, 0}; slots[n++] = -3; }
+        size_t conn_start = n;
         uint64_t now = md_now_ms();
         /* worker 尚未完成的 TCP 连接暂不参与读写轮询；完成通知会重新挂上写事件。 */
         for (int i = 0; i < (int)max_connections; i++) {
@@ -620,6 +742,7 @@ int md_server_run(md_engine *e, unsigned workers, char *err) {
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0) { snprintf(err, MD_ERROR_SIZE, "poll: %s", strerror(errno)); break; }
         if (pf[0].revents) completions(&p, cs);
+        if (ctrl_fd >= 0 && pf[ctrl_index].revents) serve_control(e, ctrl_fd);
         for (size_t i = 1; i <= count; i++) {
             if (!pf[i].revents) continue;
             const md_listener *l = md_engine_listener(e, i - 1);
@@ -638,7 +761,7 @@ int md_server_run(md_engine *e, unsigned workers, char *err) {
                 cs[slot].idle = (l->idle_timeout ? l->idle_timeout : 10) * 1000ull;
             }
         }
-        for (size_t i = count + 1; i < n; i++) {
+        for (size_t i = conn_start; i < n; i++) {
             connection *c = &cs[slots[i]];
             /* Completions/listener processing may have reused the slot. */
             if (!pf[i].revents || c->fd != pf[i].fd || c->generation != generations[i]) continue;
@@ -668,6 +791,8 @@ cleanup:
     j = p.idle;
     while (j) { job *next = j->next; stats_done(j, false, MD_SE_SHUTDOWN); free(j); j = next; }
     for (size_t i = 0; i < count; i++) if (fds[i] >= 0) close(fds[i]);
+    if (ctrl_fd >= 0) close(ctrl_fd);
+    if (ctrl_bound && ctrl_path && *ctrl_path) unlink(ctrl_path);
     if (p.wake[0] >= 0) close(p.wake[0]);
     if (p.wake[1] >= 0) close(p.wake[1]);
     for (unsigned i = 0; i < MD_LANE_COUNT; i++) pthread_cond_destroy(&p.lanes[i].ready);
