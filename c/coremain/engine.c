@@ -939,10 +939,12 @@ md_engine *md_engine_load(const char *path, bool check, char *err) {
     if (!e) { config_error(err, path, 1, "out of memory"); return NULL; }
     e->check = check;
     if (pthread_mutex_init(&e->lock, NULL)) { free(e); config_error(err, path, 1, "cannot initialize engine mutex"); return NULL; }
-    config c = {0};
-    int rc = config_read(&c, path, err);
-    if (!rc) rc = build_config(e, &c, path, err);
-    config_free(&c);
+    config *c = calloc(1, sizeof(*c));
+    if (!c) { md_engine_free(e); config_error(err, path, 1, "out of memory"); return NULL; }
+    int rc = config_read(c, path, err);
+    if (!rc) rc = build_config(e, c, path, err);
+    config_free(c);
+    free(c);
     if (!rc && !pthread_cond_init(&e->wake, NULL)) e->wake_ok = true;
     else if (!rc) rc = config_error(err, path, 1, "cannot initialize engine condition");
     if (!rc && !check && e->cache) {
@@ -1017,15 +1019,17 @@ int md_engine_flush_cache(md_engine *e, const char *target, char *out, size_t ou
 }
 int md_control_read_socket_path(const char *config_path, char *out, size_t out_size, char *err) {
     if (!config_path || !out || !out_size) return fail(err, "invalid control socket lookup arguments");
-    config c = {0};
-    int rc = config_read(&c, config_path, err);
+    config *c = calloc(1, sizeof(*c));
+    if (!c) return fail(err, "out of memory");
+    int rc = config_read(c, config_path, err);
     if (!rc) {
-        const char *ctrl = value(&c, CONTROL_SOCKET);
+        const char *ctrl = value(c, CONTROL_SOCKET);
         if (!*ctrl) rc = fail(err, "%s: control_socket is not configured", config_path);
         else if (!valid_control_socket(ctrl) || strlen(ctrl) >= out_size) rc = fail(err, "%s: invalid control_socket path", config_path);
         else snprintf(out, out_size, "%s", ctrl);
     }
-    config_free(&c);
+    config_free(c);
+    free(c);
     return rc;
 }
 const md_server_limits *md_engine_server_limits(const md_engine *e) { return e ? &e->limits : NULL; }

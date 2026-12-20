@@ -630,50 +630,52 @@ static void nft_tests(void) {
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) assert(!md_nft_new(bad[i], err));
 }
 static void multi_group_cache_tests(void) {
-    md_packet q, r1, r2, r3, hit;
+    struct { md_packet q, r1, r2, r3, hit, cq, cr; } *pkts = calloc(1, sizeof(*pkts));
+    assert(pkts);
     md_cache_options o = {0};
     o.foreign_reserve_percent = 50;
     o.stale_ttl[2] = 20;
     md_cache *c = md_cache_new_ex(4, &o); assert(c);
-    query(&q, "shared.example.test", 0x0100, 1);
-    positive(&q, &r1, 60); r1.data[r1.len - 1] = 10;
-    positive(&q, &r2, 60); r2.data[r2.len - 1] = 20;
-    positive(&q, &r3, 60); r3.data[r3.len - 1] = 30;
+    query(&pkts->q, "shared.example.test", 0x0100, 1);
+    positive(&pkts->q, &pkts->r1, 60); pkts->r1.data[pkts->r1.len - 1] = 10;
+    positive(&pkts->q, &pkts->r2, 60); pkts->r2.data[pkts->r2.len - 1] = 20;
+    positive(&pkts->q, &pkts->r3, 60); pkts->r3.data[pkts->r3.len - 1] = 30;
     /* Same domain in groups 0, 1, 2 stay strictly isolated via key[0] namespace. */
-    assert(put_g(c, &q, &r1, 100, 0, -1, false));
-    assert(put_g(c, &q, &r2, 100, 1, -1, false));
-    assert(put_g(c, &q, &r3, 100, 2, -1, false));
-    assert(get_g(c, &q, &hit, 101, 0, 0, NULL) == 1 && hit.data[hit.len - 1] == 10);
-    assert(get_g(c, &q, &hit, 101, 1, 0, NULL) == 1 && hit.data[hit.len - 1] == 20);
-    assert(get_g(c, &q, &hit, 101, 2, 0, NULL) == 1 && hit.data[hit.len - 1] == 30);
-    assert(!get_g(c, &q, &hit, 101, 3, 0, NULL));
+    assert(put_g(c, &pkts->q, &pkts->r1, 100, 0, -1, false));
+    assert(put_g(c, &pkts->q, &pkts->r2, 100, 1, -1, false));
+    assert(put_g(c, &pkts->q, &pkts->r3, 100, 2, -1, false));
+    assert(get_g(c, &pkts->q, &pkts->hit, 101, 0, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 10);
+    assert(get_g(c, &pkts->q, &pkts->hit, 101, 1, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 20);
+    assert(get_g(c, &pkts->q, &pkts->hit, 101, 2, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 30);
+    assert(!get_g(c, &pkts->q, &pkts->hit, 101, 3, 0, NULL));
     /* Group 2 honors its own stale_ttl (20 s). */
-    assert(get_g(c, &q, &hit, 170, 2, 0, NULL) == 2);
-    assert(!get_g(c, &q, &hit, 180, 2, 0, NULL));
+    assert(get_g(c, &pkts->q, &pkts->hit, 170, 2, 0, NULL) == 2);
+    assert(!get_g(c, &pkts->q, &pkts->hit, 180, 2, 0, NULL));
     /* Re-insert group 2 and verify single-group epoch bump only flushes group 2. */
     uint32_t ep2 = md_cache_epoch(c, 2); assert(ep2 == 1);
-    assert(put_g_ep(c, &q, &r3, 100, 2, -1, false, ep2));
+    assert(put_g_ep(c, &pkts->q, &pkts->r3, 100, 2, -1, false, ep2));
     uint32_t next_ep2 = md_cache_bump_epoch(c, 2); assert(next_ep2 == 2);
-    assert(get_g(c, &q, &hit, 101, 0, 0, NULL) == 1 && hit.data[hit.len - 1] == 10);
-    assert(get_g(c, &q, &hit, 101, 1, 0, NULL) == 1 && hit.data[hit.len - 1] == 20);
-    assert(!get_g(c, &q, &hit, 101, 2, 0, NULL));
+    assert(get_g(c, &pkts->q, &pkts->hit, 101, 0, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 10);
+    assert(get_g(c, &pkts->q, &pkts->hit, 101, 1, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 20);
+    assert(!get_g(c, &pkts->q, &pkts->hit, 101, 2, 0, NULL));
     /* Stale in-flight write carrying old epoch is rejected; current epoch succeeds. */
-    assert(!put_g_ep(c, &q, &r3, 102, 2, -1, false, ep2));
-    assert(!get_g(c, &q, &hit, 102, 2, 0, NULL));
-    assert(put_g_ep(c, &q, &r3, 102, 2, -1, false, next_ep2));
-    assert(get_g(c, &q, &hit, 102, 2, 0, NULL) == 1 && hit.data[hit.len - 1] == 30);
+    assert(!put_g_ep(c, &pkts->q, &pkts->r3, 102, 2, -1, false, ep2));
+    assert(!get_g(c, &pkts->q, &pkts->hit, 102, 2, 0, NULL));
+    assert(put_g_ep(c, &pkts->q, &pkts->r3, 102, 2, -1, false, next_ep2));
+    assert(get_g(c, &pkts->q, &pkts->hit, 102, 2, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 30);
     /* Combined non-CN reserve (group 1 + group 2 = 2/4 = 50%) is protected from CN churn. */
     for (unsigned i = 0; i < 6; ++i) {
         char name[64]; snprintf(name, sizeof(name), "cn-churn-%u.test", i);
-        md_packet cq, cr; query(&cq, name, 0x0100, 1); positive(&cq, &cr, 60);
-        assert(put_g(c, &cq, &cr, 110 + i, 0, -1, false));
+        query(&pkts->cq, name, 0x0100, 1); positive(&pkts->cq, &pkts->cr, 60);
+        assert(put_g(c, &pkts->cq, &pkts->cr, 110 + i, 0, -1, false));
     }
-    assert(get_g(c, &q, &hit, 120, 1, 0, NULL) == 1 && hit.data[hit.len - 1] == 20);
-    assert(get_g(c, &q, &hit, 120, 2, 0, NULL) == 1 && hit.data[hit.len - 1] == 30);
+    assert(get_g(c, &pkts->q, &pkts->hit, 120, 1, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 20);
+    assert(get_g(c, &pkts->q, &pkts->hit, 120, 2, 0, NULL) == 1 && pkts->hit.data[pkts->hit.len - 1] == 30);
     md_cache_stats st; md_cache_get_stats(c, &st);
     assert(st.epoch[0] == 1 && st.epoch[1] == 1 && st.epoch[2] == 2);
     assert(st.entries[1] == 1 && st.entries[2] == 1);
     md_cache_free(c);
+    free(pkts);
 }
 int main(void) {
 #ifndef MD_REGEX_POSIX

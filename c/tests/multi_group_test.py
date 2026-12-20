@@ -276,7 +276,7 @@ class MultiGroupSuite:
 
     def run_all(self) -> dict:
         # Use a short /tmp dir so AF_UNIX sun_path stays well under 100 bytes on macOS.
-        with tempfile.TemporaryDirectory(prefix="mdmg-") as td:
+        with tempfile.TemporaryDirectory(prefix="mdmg-", dir="/tmp") as td:
             root = Path(td)
             rules = self.write_rules(root)
             port = unused_tcp_udp_port()

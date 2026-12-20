@@ -522,6 +522,8 @@ static void test_tunnel_override(void) {
 }
 static void test_multi_group_routing(void) {
     test_reset(); char jp_rules[600], extra[2048], err[MD_ERROR_SIZE], out[128];
+    struct { md_packet q, r, q6, qus, qf, qcn; char text[8192]; } *s = calloc(1, sizeof(*s));
+    assert(s);
     snprintf(jp_rules, sizeof(jp_rules), "%s/jp.txt", test_directory);
     test_write(jp_rules, "domain:jp.cn\ndomain:shared.test\n");
     snprintf(extra, sizeof(extra),
@@ -533,47 +535,47 @@ static void test_multi_group_routing(void) {
         "group.us.upstream=127.0.0.1:5304\n"
         "group.us.nftset_ipv4=inet,dns,us4,ipv4_addr,32\n",
         jp_rules);
-    char text[8192];
-    int n = snprintf(text, sizeof(text),
+    int n = snprintf(s->text, sizeof(s->text),
         "listen_udp=127.0.0.1:5300\nlisten_tcp=127.0.0.1:5300\n"
         "cn_domain_file=%s\ncn_upstream=127.0.0.1:5301\nforeign_upstream=127.0.0.1:5302\n"
         "nftset_ipv4=inet,dns,cn4,ipv4_addr,32\n%s",
         test_rules, extra);
-    assert(n > 0 && (size_t)n < sizeof(text)); test_write(test_config, text);
+    assert(n > 0 && (size_t)n < sizeof(s->text)); test_write(test_config, s->text);
     md_engine *e = md_engine_load(test_config, false, err); assert(e);
     assert(!md_engine_start(e, err));
     assert(md_engine_group_count(e) == 4);
     assert(!strcmp(md_engine_group_name(e, 2), "jp") && !strcmp(md_engine_group_name(e, 3), "us"));
     assert(md_engine_group_workers(e, 2) == 2 && md_engine_group_workers(e, 3) == 0);
     /* Priority: custom group (jp) overrides CN rule (domain:cn). */
-    md_packet q = test_question("api.jp.cn", 1, 0x0100), r;
+    s->q = test_question("api.jp.cn", 1, 0x0100);
     md_dns_query qv = {0};
-    assert(md_engine_dispatch_q(e, 0, &q, &qv, &r) == 1u + 2u && qv.cache_group == 2);
-    assert(!md_engine_query_q(e, 0, &q, &qv, &r, err) && test_calls[2] == 1 && !test_calls[0]);
+    assert(md_engine_dispatch_q(e, 0, &s->q, &qv, &s->r) == 1u + 2u && qv.cache_group == 2);
+    assert(!md_engine_query_q(e, 0, &s->q, &qv, &s->r, err) && test_calls[2] == 1 && !test_calls[0]);
     /* Fresh hit in jp replies directly in event loop (no nft). */
     qv.valid = false;
-    assert(md_engine_dispatch_q(e, 0, &q, &qv, &r) == MD_LANE_REPLY && r.len);
+    assert(md_engine_dispatch_q(e, 0, &s->q, &qv, &s->r) == MD_LANE_REPLY && s->r.len);
     /* filter_aaaa=1 on jp returns synthetic empty NOERROR without upstream. */
-    md_packet q6 = test_question("api.jp.cn", 28, 0x0100); qv.valid = false;
-    assert(md_engine_dispatch_q(e, 0, &q6, &qv, &r) == MD_LANE_REPLY && qv.aaaa_filtered);
-    assert((md_read16(r.data + 2) & 15) == 0 && md_read16(r.data + 6) == 0 && test_calls[2] == 1);
+    s->q6 = test_question("api.jp.cn", 28, 0x0100); qv.valid = false;
+    assert(md_engine_dispatch_q(e, 0, &s->q6, &qv, &s->r) == MD_LANE_REPLY && qv.aaaa_filtered);
+    assert((md_read16(s->r.data + 2) & 15) == 0 && md_read16(s->r.data + 6) == 0 && test_calls[2] == 1);
     /* Dedicated listener entry=3 routes directly to us and applies group nft. */
-    md_packet qus = test_question("shared.test", 1, 0x0100); qv.valid = false;
-    assert(md_engine_dispatch_q(e, 3, &qus, &qv, &r) == 1u + 3u && qv.cache_group == 3);
-    assert(!md_engine_query_q(e, 3, &qus, &qv, &r, err) && test_calls[3] == 1 && test_last_nft_target == e->groups[3].nft);
+    s->qus = test_question("shared.test", 1, 0x0100); qv.valid = false;
+    assert(md_engine_dispatch_q(e, 3, &s->qus, &qv, &s->r) == 1u + 3u && qv.cache_group == 3);
+    assert(!md_engine_query_q(e, 3, &s->qus, &qv, &s->r, err) && test_calls[3] == 1 && test_last_nft_target == e->groups[3].nft);
     /* Flush jp only: foreign and us stay cached, jp misses. */
-    md_packet qf = test_question("stay.foreign.test", 1, 0x0100);
-    (void)test_resolve(e, &qf); assert(test_calls[1] == 1);
+    s->qf = test_question("stay.foreign.test", 1, 0x0100);
+    (void)test_resolve(e, &s->qf); assert(test_calls[1] == 1);
     assert(!md_engine_flush_cache(e, "jp", out, sizeof(out)) && strstr(out, "epoch=2"));
     assert(md_engine_flush_cache(e, "missing", out, sizeof(out)) != 0);
-    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &q, &qv, &r) == 1u + 2u);
-    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &qf, &qv, &r) == MD_LANE_REPLY);
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &s->q, &qv, &s->r) == 1u + 2u);
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &s->qf, &qv, &s->r) == MD_LANE_REPLY);
     /* all-foreign flushes foreign/jp/us, keeping CN cached. */
-    md_packet qcn = test_question("keep.cn", 1, 0x0100); (void)test_resolve(e, &qcn);
+    s->qcn = test_question("keep.cn", 1, 0x0100); (void)test_resolve(e, &s->qcn);
     assert(!md_engine_flush_cache(e, "all-foreign", out, sizeof(out)) && strstr(out, "flushed=3"));
-    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &qcn, &qv, &r) == MD_LANE_CACHED);
-    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &qf, &qv, &r) == MD_LANE_FOREIGN);
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &s->qcn, &qv, &s->r) == MD_LANE_CACHED);
+    qv.valid = false; assert(md_engine_dispatch_q(e, 0, &s->qf, &qv, &s->r) == MD_LANE_FOREIGN);
     md_engine_free(e); assert(!unlink(jp_rules));
+    free(s);
 }
 int main(void) {
     strcpy(test_directory, "/tmp/mosdns-fixed-engine-XXXXXX"); assert(mkdtemp(test_directory));
