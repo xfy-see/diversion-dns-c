@@ -598,7 +598,8 @@ add element inet {table} jp4 {{ 192.0.2.88 }}
         # Short /tmp path keeps AF_UNIX sun_path within POSIX limits.
         sock_path = Path(f'/tmp/mdmg-kern-{os.getpid()}.sock')
         sock_path.unlink(missing_ok=True)
-        owner_file = out / 'nft-owners.log'
+        owner_file = Path(f'/tmp/mdmg-owners-{os.getpid()}.log')
+        owner_file.unlink(missing_ok=True)
         extra = f'''control_socket={sock_path}
 nft_owner_file={owner_file}
 queue_timeout_ms=2000
@@ -681,6 +682,7 @@ group.us.workers=1
             rc = a.stop()
             jp_up.close(); jps_up.close(); us_up.close()
             sock_path.unlink(missing_ok=True)
+            owner_file.unlink(missing_ok=True)
             assert rc == 0, f'multi-group-flush-nft exited {rc}'
 
     complete = False
